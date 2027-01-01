@@ -7,7 +7,7 @@ use neurawaf_core::config::{WafConfig, WafMode};
 use neurawaf_proxy::{build_router, AppState};
 use tokio::net::TcpListener;
 use tokio::signal;
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -32,6 +32,22 @@ struct Cli {
     /// Override WAF mode ("block" or "monitor")
     #[arg(long, env = "NEURAWAF_MODE")]
     mode: Option<String>,
+
+    /// Override admin username for Control Panel authentication
+    #[arg(long, env = "NEURAWAF_ADMIN_USERNAME")]
+    admin_username: Option<String>,
+
+    /// Override admin password for Control Panel authentication
+    #[arg(long, env = "NEURAWAF_ADMIN_PASSWORD")]
+    admin_password: Option<String>,
+
+    /// Optional static Bearer API token for Control Plane automation
+    #[arg(long, env = "NEURAWAF_API_TOKEN")]
+    api_token: Option<String>,
+
+    /// Disable authentication on Control Panel & Control Plane APIs (not recommended in production)
+    #[arg(long, env = "NEURAWAF_DISABLE_AUTH", default_value_t = false)]
+    disable_auth: bool,
 
     /// Output structured JSON logs
     #[arg(long, env = "NEURAWAF_JSON_LOGS", default_value_t = false)]
@@ -62,6 +78,18 @@ async fn main() -> anyhow::Result<()> {
             other => anyhow::bail!("invalid --mode '{other}': expected 'block' or 'monitor'"),
         };
     }
+    if let Some(username) = cli.admin_username {
+        config.auth.username = username;
+    }
+    if let Some(password) = cli.admin_password {
+        config.auth.password = Some(password);
+    }
+    if let Some(token) = cli.api_token {
+        config.auth.api_token = Some(token);
+    }
+    if cli.disable_auth {
+        config.auth.enabled = false;
+    }
 
     config.validate()?;
 
@@ -72,6 +100,17 @@ async fn main() -> anyhow::Result<()> {
         .with_context(|| format!("invalid listen_addr '{}'", config.server.listen_addr))?;
 
     let state = AppState::from_config(config.clone())?;
+
+    if !state.auth.is_enabled() {
+        warn!("Control plane authentication is DISABLED (--disable-auth / auth.enabled = false)");
+    } else if let Some(bootstrap_pwd) = state.auth.bootstrap_password() {
+        warn!(
+            username = %state.auth.username(),
+            bootstrap_password = %bootstrap_pwd,
+            "No admin password configured; generated ephemeral bootstrap password. Set NEURAWAF_ADMIN_PASSWORD in production."
+        );
+    }
+
     let router = build_router(state);
 
     let listener = TcpListener::bind(listen_addr)
@@ -84,6 +123,7 @@ async fn main() -> anyhow::Result<()> {
         upstream = %config.server.upstream_url,
         mode = ?config.policy.mode,
         ai_provider = ?config.ai.provider,
+        auth_enabled = config.auth.enabled,
         "NeuraWAF started"
     );
 

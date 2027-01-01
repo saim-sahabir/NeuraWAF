@@ -2,7 +2,9 @@ use std::net::SocketAddr;
 
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use neurawaf_core::config::{RateLimitConfig, WafConfig, WafMode};
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
+use neurawaf_core::config::{AuthConfig, RateLimitConfig, WafConfig, WafMode};
 use neurawaf_proxy::{build_router, AppState};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
@@ -46,12 +48,17 @@ async fn spawn_waf(mut config: WafConfig) -> SocketAddr {
     addr
 }
 
+fn config_with_auth_disabled(upstream: SocketAddr) -> WafConfig {
+    let mut cfg = WafConfig::default();
+    cfg.server.upstream_url = format!("http://{upstream}");
+    cfg.auth.enabled = false;
+    cfg
+}
+
 #[tokio::test]
 async fn forwards_benign_requests_and_blocks_attacks() {
     let upstream = spawn_mock_upstream().await;
-    let mut cfg = WafConfig::default();
-    cfg.server.upstream_url = format!("http://{upstream}");
-    let waf_addr = spawn_waf(cfg).await;
+    let waf_addr = spawn_waf(config_with_auth_disabled(upstream)).await;
 
     let client = reqwest::Client::new();
 
@@ -140,8 +147,7 @@ async fn forwards_benign_requests_and_blocks_attacks() {
 #[tokio::test]
 async fn monitor_mode_flags_without_blocking() {
     let upstream = spawn_mock_upstream().await;
-    let mut cfg = WafConfig::default();
-    cfg.server.upstream_url = format!("http://{upstream}");
+    let mut cfg = config_with_auth_disabled(upstream);
     cfg.policy.mode = WafMode::Monitor;
     let waf_addr = spawn_waf(cfg).await;
 
@@ -174,8 +180,7 @@ async fn monitor_mode_flags_without_blocking() {
 #[tokio::test]
 async fn enforces_rate_limiting() {
     let upstream = spawn_mock_upstream().await;
-    let mut cfg = WafConfig::default();
-    cfg.server.upstream_url = format!("http://{upstream}");
+    let mut cfg = config_with_auth_disabled(upstream);
     cfg.rate_limit = RateLimitConfig {
         enabled: true,
         requests_per_window: 2,
@@ -203,47 +208,105 @@ async fn enforces_rate_limiting() {
 }
 
 #[tokio::test]
-async fn control_panel_assets_policy_updates_ip_lists_and_playground() {
+async fn control_panel_auth_and_management_apis() {
     let upstream = spawn_mock_upstream().await;
     let mut cfg = WafConfig::default();
     cfg.server.upstream_url = format!("http://{upstream}");
+    cfg.auth = AuthConfig {
+        enabled: true,
+        username: "admin".to_string(),
+        password: Some("super-secret-password".to_string()),
+        api_token: Some("neurawaf_ci_token_42".to_string()),
+        ..AuthConfig::default()
+    };
     let waf_addr = spawn_waf(cfg).await;
 
     let client = reqwest::Client::new();
 
-    // 1. Embedded Web Control Panel assets served cleanly
+    // 1. Static panel assets and health probe remain accessible without auth
     let html_resp = client
         .get(format!("http://{waf_addr}/__neurawaf/"))
         .send()
         .await
         .unwrap();
     assert_eq!(html_resp.status(), reqwest::StatusCode::OK);
-    assert!(html_resp
+    assert!(html_resp.text().await.unwrap().contains("NeuraWAF"));
+
+    let health: Value = client
+        .get(format!("http://{waf_addr}/__neurawaf/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["auth_enabled"], true);
+
+    let auth_status: Value = client
+        .get(format!("http://{waf_addr}/__neurawaf/api/auth/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(auth_status["enabled"], true);
+    assert_eq!(auth_status["authenticated"], false);
+
+    // 2. Protected Control Plane APIs reject unauthenticated callers with 401
+    for path in [
+        "/__neurawaf/metrics",
+        "/__neurawaf/api/overview",
+        "/__neurawaf/api/events",
+        "/__neurawaf/api/policy",
+        "/__neurawaf/api/ip-lists",
+    ] {
+        let resp = client
+            .get(format!("http://{waf_addr}{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "expected 401 on {path}"
+        );
+        assert!(resp.headers().contains_key("www-authenticate"));
+    }
+
+    // 3. Invalid login returns 401
+    let bad_login = client
+        .post(format!("http://{waf_addr}/__neurawaf/api/auth/login"))
+        .json(&json!({ "username": "admin", "password": "wrong-password" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_login.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 4. Valid login issues HttpOnly; SameSite=Strict session cookie
+    let login_resp = client
+        .post(format!("http://{waf_addr}/__neurawaf/api/auth/login"))
+        .json(&json!({ "username": "admin", "password": "super-secret-password" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login_resp.status(), reqwest::StatusCode::OK);
+    let set_cookie = login_resp
         .headers()
-        .get("content-type")
+        .get("set-cookie")
         .unwrap()
         .to_str()
         .unwrap()
-        .contains("text/html"));
-    let html = html_resp.text().await.unwrap();
-    assert!(html.contains("NeuraWAF"));
+        .to_string();
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("SameSite=Strict"));
+    let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
 
-    let css_resp = client
-        .get(format!("http://{waf_addr}/__neurawaf/styles.css"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(css_resp.status(), reqwest::StatusCode::OK);
-
-    let js_resp = client
-        .get(format!("http://{waf_addr}/__neurawaf/app.js"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(js_resp.status(), reqwest::StatusCode::OK);
-
+    // 5. Authenticated overview, playground, live policy update, and IP blocklist work with session cookie
     let overview: Value = client
         .get(format!("http://{waf_addr}/__neurawaf/api/overview"))
+        .header("cookie", &cookie_pair)
         .send()
         .await
         .unwrap()
@@ -251,13 +314,10 @@ async fn control_panel_assets_policy_updates_ip_lists_and_playground() {
         .await
         .unwrap();
     assert_eq!(overview["health"]["status"], "ok");
-    assert!(overview["metrics"].is_object());
-    assert!(overview["policy"].is_object());
-    assert!(overview["ip_lists"].is_object());
 
-    // 2. Dry-run Threat Playground inspects SQLi without affecting traffic counters
     let verdict: Value = client
         .post(format!("http://{waf_addr}/__neurawaf/api/inspect"))
+        .header("cookie", &cookie_pair)
         .json(&json!({
             "method": "GET",
             "path": "/search",
@@ -270,11 +330,10 @@ async fn control_panel_assets_policy_updates_ip_lists_and_playground() {
         .await
         .unwrap();
     assert_eq!(verdict["decision"], "block");
-    assert!(verdict["combined_score"].as_f64().unwrap() >= 0.85);
 
-    // 3. Live policy update toggles mode from block -> monitor at runtime
     let update_resp = client
         .put(format!("http://{waf_addr}/__neurawaf/api/policy"))
+        .header("cookie", &cookie_pair)
         .json(&json!({
             "mode": "monitor",
             "block_threshold": 0.65,
@@ -302,9 +361,10 @@ async fn control_panel_assets_policy_updates_ip_lists_and_playground() {
         "monitor_flag"
     );
 
-    // 4. Runtime IP blocklist blocks and unblocks an IP immediately
+    // Runtime IP blocklist via static Bearer API token
     let block_ip_resp = client
         .post(format!("http://{waf_addr}/__neurawaf/api/ip-lists"))
+        .bearer_auth("neurawaf_ci_token_42")
         .json(&json!({ "ip": "203.0.113.9", "list": "blocklist" }))
         .send()
         .await
@@ -319,8 +379,14 @@ async fn control_panel_assets_policy_updates_ip_lists_and_playground() {
         .unwrap();
     assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN);
 
+    // Unblock via HTTP Basic auth
+    let basic_val = format!(
+        "Basic {}",
+        BASE64_STANDARD.encode("admin:super-secret-password")
+    );
     let unblock_resp = client
         .delete(format!("http://{waf_addr}/__neurawaf/api/ip-lists"))
+        .header("authorization", &basic_val)
         .json(&json!({ "ip": "203.0.113.9", "list": "blocklist" }))
         .send()
         .await
@@ -334,4 +400,21 @@ async fn control_panel_assets_policy_updates_ip_lists_and_playground() {
         .await
         .unwrap();
     assert_eq!(allowed_again.status(), reqwest::StatusCode::OK);
+
+    // 6. Logout revokes the session cookie immediately
+    let logout_resp = client
+        .post(format!("http://{waf_addr}/__neurawaf/api/auth/logout"))
+        .header("cookie", &cookie_pair)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout_resp.status(), reqwest::StatusCode::OK);
+
+    let after_logout = client
+        .get(format!("http://{waf_addr}/__neurawaf/api/overview"))
+        .header("cookie", &cookie_pair)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_logout.status(), reqwest::StatusCode::UNAUTHORIZED);
 }

@@ -16,7 +16,7 @@ NeuraWAF/
 │   ├── neurawaf-rules/               # OWASP regex rule engine & multi-pass payload decoder
 │   ├── neurawaf-ai/                  # Pluggable AiAnalyzer trait (local ML + OpenAI-compatible LLM)
 │   ├── neurawaf-engine/              # Hybrid InspectionEngine fusing rule & AI scores with live policy updates
-│   └── neurawaf-proxy/               # Axum reverse proxy, IP rate limiter, IP ACL, Control Plane API & embedded UI
+│   └── neurawaf-proxy/               # Axum reverse proxy, IP rate limiter, IP ACL, AuthManager, Control Plane API & UI
 └── apps/
     ├── neurawaf-cli/                 # Main `neurawaf` binary (CLI flags, env overrides, graceful shutdown)
     └── neurawaf-panel/               # Web Control Panel UI (HTML/CSS/JS embedded at `/__neurawaf/`)
@@ -50,24 +50,32 @@ Client Request
     - `local_statistical` (default): Zero-dependency, sub-millisecond statistical/lexical anomaly scorer (Shannon entropy, metacharacter density, encoding obfuscation ratios, lexical exploit signals).
     - `openai_compatible`: Hybrid two-stage inspector that escalates borderline/suspicious traffic to any OpenAI-compatible Chat Completions endpoint (OpenAI, Ollama, vLLM, LiteLLM) with timeout protection and automatic fallback.
 - **Embedded Web Control Panel (`apps/neurawaf-panel`)**: Served directly at `/__neurawaf/` with zero external runtime dependencies:
+  - **Sign-In & Session Management**: Built-in administrator login screen backed by `HttpOnly; SameSite=Strict` session cookies, brute-force rate limiting, and one-click sign-out.
   - **Overview**: Live KPIs, threat category breakdown bars, active protection profile, and recent traffic table with slide-over event inspection drawer.
   - **Live Events**: Filterable & searchable request telemetry log with matched OWASP rules, AI signals, and one-click client IP blocking.
   - **Policy & Access**: Live runtime tuning of enforcement mode (`block` / `monitor`), block threshold, rule/AI fusion weights, and IP blocklist/allowlist management with zero restarts.
   - **Threat Playground**: Interactive dry-run request workbench with built-in OWASP/obfuscation presets to test the live engine safely.
+- **Control Plane Authentication (Secure by Default)**:
+  - Protects `/__neurawaf/metrics` and all `/__neurawaf/api/*` endpoints using constant-time credential verification (`subtle`).
+  - Supports **Session Cookies** (UI login), **Bearer API Tokens** (`NEURAWAF_API_TOKEN` for automation/CI), and **HTTP Basic Auth**.
+  - Generates a one-time CSPRNG bootstrap password at startup if `NEURAWAF_ADMIN_PASSWORD` is unset.
 - **Per-IP Sliding-Window Rate Limiter**: Lock-free concurrent rate limiting (`dashmap`) returning `429 Too Many Requests` with `Retry-After`.
 
 ## Control Plane Endpoints
 
-| Endpoint | Method(s) | Description |
-| --- | --- | --- |
-| `/__neurawaf/` | `GET` | Embedded Web Control Panel UI |
-| `/__neurawaf/health` | `GET` | Service health, active enforcement mode, and AI analyzer |
-| `/__neurawaf/metrics` | `GET` | Real-time counters, average latency, and category breakdown |
-| `/__neurawaf/api/overview` | `GET` | Consolidated snapshot for the Web Control Panel |
-| `/__neurawaf/api/events` | `GET`, `DELETE` | Query or clear recent security events (`?limit=50&decision=block`) |
-| `/__neurawaf/api/policy` | `GET`, `PUT` | Inspect or update enforcement mode, threshold, and weights live |
-| `/__neurawaf/api/ip-lists` | `GET`, `POST`, `DELETE` | Manage runtime IP blocklist and allowlist |
-| `/__neurawaf/api/inspect` | `POST` | Dry-run payload inspection through the live hybrid engine |
+| Endpoint | Method(s) | Auth | Description |
+| --- | --- | --- | --- |
+| `/__neurawaf/` | `GET` | Public shell | Embedded Web Control Panel UI (renders Sign-In when unauthenticated) |
+| `/__neurawaf/health` | `GET` | Public | Liveness probe (`status`, `version`, `auth_enabled`) |
+| `/__neurawaf/api/auth/status` | `GET` | Public | Check auth enforcement and current session state |
+| `/__neurawaf/api/auth/login` | `POST` | Public (rate limited) | Authenticate with username/password and set `HttpOnly` session cookie |
+| `/__neurawaf/api/auth/logout` | `POST` | Public | Revoke active session token and clear cookie |
+| `/__neurawaf/metrics` | `GET` | Protected | Real-time counters, average latency, and category breakdown |
+| `/__neurawaf/api/overview` | `GET` | Protected | Consolidated snapshot for the Web Control Panel |
+| `/__neurawaf/api/events` | `GET`, `DELETE` | Protected | Query or clear recent security events (`?limit=50&decision=block`) |
+| `/__neurawaf/api/policy` | `GET`, `PUT` | Protected | Inspect or update enforcement mode, threshold, and weights live |
+| `/__neurawaf/api/ip-lists` | `GET`, `POST`, `DELETE` | Protected | Manage runtime IP blocklist and allowlist |
+| `/__neurawaf/api/inspect` | `POST` | Protected | Dry-run payload inspection through the live hybrid engine |
 
 ## Quick Start
 
@@ -81,14 +89,30 @@ Client Request
 # Copy and customize configuration
 cp neurawaf.example.toml neurawaf.toml
 
-# Run the CLI from the workspace
+# Run with an admin password (and optional static Bearer API token)
+NEURAWAF_ADMIN_PASSWORD="change-me" \
+NEURAWAF_API_TOKEN="my-automation-token" \
 cargo run -p neurawaf-cli -- --config neurawaf.toml
 
-# Or override flags directly
-cargo run -p neurawaf-cli -- --listen 127.0.0.1:8080 --upstream http://127.0.0.1:3000 --mode block
+# Or override flags directly (if --admin-password is omitted, a bootstrap password is logged once)
+cargo run -p neurawaf-cli -- \
+  --listen 127.0.0.1:8080 \
+  --upstream http://127.0.0.1:3000 \
+  --mode block \
+  --admin-password "change-me"
 ```
 
-Open the Web Control Panel at `http://127.0.0.1:8080/__neurawaf/`.
+Open the Web Control Panel at `http://127.0.0.1:8080/__neurawaf/` and sign in.
+
+### Automation Examples (Bearer Token & Basic Auth)
+
+```bash
+# Query metrics using a static Bearer API token
+curl -H "Authorization: Bearer my-automation-token" http://127.0.0.1:8080/__neurawaf/metrics
+
+# Query overview using HTTP Basic auth
+curl -u admin:change-me http://127.0.0.1:8080/__neurawaf/api/overview
+```
 
 ### Optional: Enable Hybrid LLM Analysis
 
