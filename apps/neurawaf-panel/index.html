@@ -12,7 +12,42 @@
   <link rel="stylesheet" href="/__neurawaf/styles.css" />
 </head>
 <body>
-  <div class="app-shell">
+  <!-- Authentication Sign-In Screen -->
+  <div class="auth-screen is-hidden" id="auth-screen" aria-label="Control Panel Sign In">
+    <div class="auth-card">
+      <div class="auth-brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+            <path d="M12 2.5L4 6V11.8C4 16.9 7.4 20.8 12 22C16.6 20.8 20 16.9 20 11.8V6L12 2.5Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" />
+            <circle cx="12" cy="11.5" r="2.5" fill="currentColor" />
+            <path d="M12 7V9M12 14V16.5M8 11.5H9.5M14.5 11.5H16" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+          </svg>
+        </div>
+        <div>
+          <span class="brand-name">NeuraWAF</span>
+          <span class="auth-subtitle">Control Panel Authentication</span>
+        </div>
+      </div>
+
+      <p class="auth-copy">Sign in with your administrator credentials to manage policies, telemetry, and IP access lists.</p>
+
+      <div class="auth-error is-hidden" id="login-error" role="alert"></div>
+
+      <form id="login-form" class="form-stack">
+        <div class="field">
+          <label class="field-label" for="login-username">Username</label>
+          <input type="text" id="login-username" class="input" value="admin" autocomplete="username" required />
+        </div>
+        <div class="field">
+          <label class="field-label" for="login-password">Password</label>
+          <input type="password" id="login-password" class="input" placeholder="Enter administrator password" autocomplete="current-password" required />
+        </div>
+        <button class="btn btn-primary auth-submit" id="btn-login" type="submit">Sign In</button>
+      </form>
+    </div>
+  </div>
+
+  <div class="app-shell is-hidden" id="app-shell">
     <!-- Sidebar Navigation -->
     <aside class="sidebar" id="sidebar" aria-label="Primary Navigation">
       <div class="brand">
@@ -73,6 +108,10 @@
         <div class="engine-meta">
           <span class="meta-label">Upstream</span>
           <span class="meta-value mono truncate" id="sidebar-upstream">—</span>
+        </div>
+        <div class="auth-footer is-hidden" id="auth-footer">
+          <span class="mono auth-user" id="sidebar-user">admin</span>
+          <button class="link-btn" id="btn-logout" type="button">Sign out</button>
         </div>
       </div>
     </aside>

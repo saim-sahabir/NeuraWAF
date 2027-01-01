@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use axum::body::{to_bytes, Body};
 use axum::extract::{ConnectInfo, Query, Request, State};
-use axum::http::{HeaderName, HeaderValue, Response, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Response, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -20,6 +21,7 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::access_control::{IpAccessControl, IpAccessDecision};
+use crate::auth::{AuthManager, LoginError};
 use crate::panel;
 use crate::rate_limit::IpRateLimiter;
 
@@ -31,6 +33,7 @@ pub struct AppState {
     pub engine: Arc<InspectionEngine>,
     pub rate_limiter: Arc<IpRateLimiter>,
     pub access_control: Arc<IpAccessControl>,
+    pub auth: Arc<AuthManager>,
     pub metrics: Arc<MetricsRegistry>,
     pub events: Arc<EventLog>,
     pub http_client: reqwest::Client,
@@ -41,6 +44,7 @@ impl AppState {
         config.validate()?;
         let engine = InspectionEngine::new(config.policy.clone(), &config.ai);
         let rate_limiter = IpRateLimiter::new(&config.rate_limit);
+        let auth = AuthManager::from_config(&config.auth);
         let http_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(
                 config.server.upstream_timeout_secs.max(1),
@@ -53,6 +57,7 @@ impl AppState {
             engine: Arc::new(engine),
             rate_limiter: Arc::new(rate_limiter),
             access_control: Arc::new(IpAccessControl::new()),
+            auth: Arc::new(auth),
             metrics: Arc::new(MetricsRegistry::new()),
             events: Arc::new(EventLog::new(DEFAULT_EVENT_LOG_CAPACITY)),
             http_client,
@@ -61,16 +66,8 @@ impl AppState {
 }
 
 pub fn build_router(state: AppState) -> Router {
-    Router::new()
-        // Embedded Web Control Panel
-        .route("/__neurawaf", get(panel::serve_index))
-        .route("/__neurawaf/", get(panel::serve_index))
-        .route("/__neurawaf/styles.css", get(panel::serve_styles))
-        .route("/__neurawaf/app.js", get(panel::serve_app_js))
-        // Control Plane Health & Metrics
-        .route("/__neurawaf/health", get(health_handler))
+    let protected_control_plane = Router::new()
         .route("/__neurawaf/metrics", get(metrics_handler))
-        // Control Plane Interactive Management APIs
         .route("/__neurawaf/api/overview", get(overview_handler))
         .route(
             "/__neurawaf/api/events",
@@ -87,8 +84,50 @@ pub fn build_router(state: AppState) -> Router {
                 .delete(remove_ip_list_handler),
         )
         .route("/__neurawaf/api/inspect", post(dry_run_inspect_handler))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_control_plane_auth,
+        ));
+
+    Router::new()
+        // Embedded Web Control Panel assets (public shell; APIs require auth)
+        .route("/__neurawaf", get(panel::serve_index))
+        .route("/__neurawaf/", get(panel::serve_index))
+        .route("/__neurawaf/styles.css", get(panel::serve_styles))
+        .route("/__neurawaf/app.js", get(panel::serve_app_js))
+        // Public liveness probe & authentication endpoints
+        .route("/__neurawaf/health", get(health_handler))
+        .route("/__neurawaf/api/auth/status", get(auth_status_handler))
+        .route("/__neurawaf/api/auth/login", post(auth_login_handler))
+        .route("/__neurawaf/api/auth/logout", post(auth_logout_handler))
+        // Protected Control Plane APIs
+        .merge(protected_control_plane)
         .fallback(proxy_handler)
         .with_state(state)
+}
+
+async fn require_control_plane_auth(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response<Body> {
+    if state.auth.authenticate_headers(req.headers()).is_some() {
+        return next.run(req).await;
+    }
+
+    let mut resp = (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({
+            "error": "unauthorized",
+            "message": "Authentication required to access NeuraWAF control plane",
+        })),
+    )
+        .into_response();
+    resp.headers_mut().insert(
+        header::WWW_AUTHENTICATE,
+        HeaderValue::from_static("Bearer realm=\"NeuraWAF\""),
+    );
+    resp
 }
 
 async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
@@ -96,10 +135,109 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
         "status": "ok",
         "service": "neurawaf",
         "version": env!("CARGO_PKG_VERSION"),
-        "mode": state.engine.mode(),
-        "ai_analyzer": state.engine.analyzer_name(),
-        "upstream": state.config.server.upstream_url,
+        "auth_enabled": state.auth.is_enabled(),
     }))
+}
+
+async fn auth_status_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let authenticated_user = state.auth.authenticate_headers(&headers);
+    Json(json!({
+        "enabled": state.auth.is_enabled(),
+        "authenticated": authenticated_user.is_some(),
+        "username": authenticated_user,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct LoginRequest {
+    username: String,
+    password: String,
+}
+
+async fn auth_login_handler(State(state): State<AppState>, req: Request) -> Response<Body> {
+    let client_ip = extract_client_ip(&req);
+    let body_bytes = match to_bytes(req.into_body(), 8 * 1024).await {
+        Ok(b) => b,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "invalid_login_payload" })),
+            )
+                .into_response();
+        }
+    };
+
+    let payload: LoginRequest = match serde_json::from_slice(&body_bytes) {
+        Ok(p) => p,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "invalid_login_payload" })),
+            )
+                .into_response();
+        }
+    };
+
+    match state
+        .auth
+        .login(client_ip, &payload.username, &payload.password)
+    {
+        Ok(token) => {
+            info!(client_ip = %client_ip, username = %state.auth.username(), "Control plane login succeeded");
+            let mut resp = (
+                StatusCode::OK,
+                Json(json!({
+                    "authenticated": true,
+                    "username": state.auth.username(),
+                })),
+            )
+                .into_response();
+            if let Ok(cookie_val) = HeaderValue::from_str(&state.auth.build_session_cookie(&token))
+            {
+                resp.headers_mut().insert(header::SET_COOKIE, cookie_val);
+            }
+            resp
+        }
+        Err(LoginError::InvalidCredentials) => {
+            warn!(client_ip = %client_ip, username = %payload.username, "Control plane login rejected: invalid credentials");
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({
+                    "error": "invalid_credentials",
+                    "message": "Invalid username or password",
+                })),
+            )
+                .into_response()
+        }
+        Err(LoginError::RateLimited { retry_after_secs }) => {
+            warn!(client_ip = %client_ip, retry_after_secs, "Control plane login rate limited");
+            let mut resp = (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({
+                    "error": "login_rate_limited",
+                    "message": "Too many login attempts; please wait before retrying",
+                    "retry_after_secs": retry_after_secs,
+                })),
+            )
+                .into_response();
+            if let Ok(val) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, val);
+            }
+            resp
+        }
+    }
+}
+
+async fn auth_logout_handler(State(state): State<AppState>, headers: HeaderMap) -> Response<Body> {
+    state.auth.logout(&headers);
+    let mut resp = (StatusCode::OK, Json(json!({ "authenticated": false }))).into_response();
+    if let Ok(cookie_val) = HeaderValue::from_str(&state.auth.build_clear_cookie()) {
+        resp.headers_mut().insert(header::SET_COOKIE, cookie_val);
+    }
+    resp
 }
 
 async fn overview_handler(State(state): State<AppState>) -> impl IntoResponse {
@@ -111,6 +249,7 @@ async fn overview_handler(State(state): State<AppState>) -> impl IntoResponse {
             "mode": state.engine.mode(),
             "ai_analyzer": state.engine.analyzer_name(),
             "upstream": state.config.server.upstream_url,
+            "auth_enabled": state.auth.is_enabled(),
         },
         "metrics": state.metrics.snapshot(),
         "events": state.events.list(100, None),
@@ -320,8 +459,7 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response<
             )
                 .into_response();
             if let Ok(val) = HeaderValue::from_str(&rate_status.retry_after_secs.to_string()) {
-                resp.headers_mut()
-                    .insert(axum::http::header::RETRY_AFTER, val);
+                resp.headers_mut().insert(header::RETRY_AFTER, val);
             }
             attach_waf_headers(resp.headers_mut(), &req_id, "rate_limited");
             return resp;

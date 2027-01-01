@@ -38,3 +38,17 @@ enabled = true
 requests_per_window = 120
 # Sliding window duration in seconds
 window_secs = 60
+
+[auth]
+# Require authentication for /__neurawaf/metrics and /__neurawaf/api/*
+enabled = true
+# Administrator username for Web Control Panel login and HTTP Basic auth
+username = "admin"
+# Environment variable holding the admin password (if unset, an ephemeral password is generated at startup)
+password_env = "NEURAWAF_ADMIN_PASSWORD"
+# Optional environment variable holding a static Bearer token for automation/CI
+api_token_env = "NEURAWAF_API_TOKEN"
+# Session cookie lifetime in seconds (default 8 hours)
+session_ttl_secs = 28800
+# Set Secure flag on session cookies when running behind HTTPS/TLS
+secure_cookie = false

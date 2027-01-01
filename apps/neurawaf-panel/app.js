@@ -87,6 +87,9 @@
     activeDrawerEvent: null,
     refreshTimer: null,
     policyDirty: false,
+    authEnabled: true,
+    authenticated: false,
+    username: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -161,14 +164,55 @@
 
   async function apiFetch(url, options = {}) {
     const resp = await fetch(url, {
+      credentials: "same-origin",
       headers: { "Content-Type": "application/json", ...(options.headers || {}) },
       ...options,
     });
     const data = await resp.json().catch(() => ({}));
+    if (resp.status === 401 && url !== "/__neurawaf/api/auth/login") {
+      showAuthScreen("Session expired. Please sign in again.");
+      const err = new Error(data.message || "Authentication required");
+      err.status = 401;
+      throw err;
+    }
     if (!resp.ok) {
-      throw new Error(data.error || data.message || `Request failed (${resp.status})`);
+      const err = new Error(data.message || data.error || `Request failed (${resp.status})`);
+      err.status = resp.status;
+      throw err;
     }
     return data;
+  }
+
+  function showAuthScreen(errorMessage = "") {
+    state.authenticated = false;
+    stopAutoRefresh();
+    $("app-shell").classList.add("is-hidden");
+    $("auth-screen").classList.remove("is-hidden");
+    const errEl = $("login-error");
+    if (errorMessage) {
+      errEl.textContent = errorMessage;
+      errEl.classList.remove("is-hidden");
+    } else {
+      errEl.textContent = "";
+      errEl.classList.add("is-hidden");
+    }
+    const pwd = $("login-password");
+    if (pwd) pwd.focus();
+  }
+
+  function showAppShell(username, authEnabled) {
+    state.authenticated = true;
+    state.authEnabled = authEnabled;
+    state.username = username;
+    $("auth-screen").classList.add("is-hidden");
+    $("app-shell").classList.remove("is-hidden");
+    const authFooter = $("auth-footer");
+    if (authEnabled) {
+      $("sidebar-user").textContent = username || "admin";
+      authFooter.classList.remove("is-hidden");
+    } else {
+      authFooter.classList.add("is-hidden");
+    }
   }
 
   function switchView(viewName) {
@@ -714,12 +758,43 @@
         showToast(err.message, true);
       }
     });
+    // Authentication login / logout
+    $("login-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const errEl = $("login-error");
+      errEl.classList.add("is-hidden");
+      const username = $("login-username").value.trim();
+      const password = $("login-password").value;
+      try {
+        const res = await apiFetch("/__neurawaf/api/auth/login", {
+          method: "POST",
+          body: JSON.stringify({ username, password }),
+        });
+        $("login-password").value = "";
+        showAppShell(res.username || username, true);
+        await refreshAll(true);
+        if ($("toggle-autorefresh").checked) startAutoRefresh();
+      } catch (err) {
+        errEl.textContent = err.message || "Sign in failed";
+        errEl.classList.remove("is-hidden");
+      }
+    });
+
+    $("btn-logout").addEventListener("click", async () => {
+      try {
+        await apiFetch("/__neurawaf/api/auth/logout", { method: "POST" });
+      } catch {
+        // Ignore network errors during logout
+      }
+      showAuthScreen();
+      showToast("Signed out");
+    });
   }
 
   function startAutoRefresh() {
     stopAutoRefresh();
     state.refreshTimer = setInterval(() => {
-      if (document.visibilityState === "visible") {
+      if (state.authenticated && document.visibilityState === "visible") {
         refreshAll(false);
       }
     }, 5000);
@@ -732,9 +807,21 @@
     }
   }
 
-  document.addEventListener("DOMContentLoaded", () => {
+  async function bootstrap() {
     bindEvents();
-    refreshAll(true);
-    startAutoRefresh();
-  });
+    try {
+      const authStatus = await apiFetch("/__neurawaf/api/auth/status");
+      if (authStatus.enabled && !authStatus.authenticated) {
+        showAuthScreen();
+        return;
+      }
+      showAppShell(authStatus.username, Boolean(authStatus.enabled));
+      await refreshAll(true);
+      if ($("toggle-autorefresh").checked) startAutoRefresh();
+    } catch {
+      showAuthScreen("Unable to reach NeuraWAF control plane.");
+    }
+  }
+
+  document.addEventListener("DOMContentLoaded", bootstrap);
 })();
