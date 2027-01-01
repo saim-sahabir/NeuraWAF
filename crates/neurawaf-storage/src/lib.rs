@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use neurawaf_core::config::{AlertFormat, AlertsConfig, PolicyConfig, WafMode};
+use neurawaf_core::config::{AlertFormat, AlertsConfig, PolicyConfig, SiteRoute, WafMode};
 use neurawaf_core::events::SecurityEvent;
 use neurawaf_core::models::{
     CustomRule, CustomRuleAction, Decision, RuleTarget, ThreatCategory, ThreatFinding,
@@ -142,6 +142,18 @@ impl Storage {
                 min_score REAL NOT NULL,
                 cooldown_secs INTEGER NOT NULL,
                 alert_on_rate_limit INTEGER NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sites (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                host TEXT NOT NULL,
+                upstream_url TEXT NOT NULL,
+                mode TEXT,
+                block_threshold REAL,
+                preserve_host INTEGER NOT NULL,
+                enabled INTEGER NOT NULL,
                 updated_at TEXT NOT NULL
             );
             ",
@@ -493,6 +505,80 @@ impl Storage {
         conn.execute("DELETE FROM security_events", [])?;
         Ok(())
     }
+
+    pub fn list_sites(&self) -> Result<Vec<SiteRoute>, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, host, upstream_url, mode, block_threshold, preserve_host, enabled
+             FROM sites
+             ORDER BY host ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let mode_opt: Option<String> = r.get(4)?;
+            let mode = mode_opt.and_then(|s| match s.as_str() {
+                "block" => Some(WafMode::Block),
+                "monitor" => Some(WafMode::Monitor),
+                _ => None,
+            });
+            let block_threshold = r.get::<_, Option<f64>>(5)?.map(|v| v as f32);
+            Ok(SiteRoute {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                host: r.get(2)?,
+                upstream_url: r.get(3)?,
+                mode,
+                block_threshold,
+                preserve_host: r.get::<_, i64>(6)? != 0,
+                enabled: r.get::<_, i64>(7)? != 0,
+            })
+        })?;
+
+        let mut sites = Vec::new();
+        for row in rows {
+            sites.push(row?);
+        }
+        Ok(sites)
+    }
+
+    pub fn upsert_site(&self, site: &SiteRoute) -> Result<(), StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let mode_opt = site.mode.map(|m| match m {
+            WafMode::Block => "block",
+            WafMode::Monitor => "monitor",
+        });
+        conn.execute(
+            "INSERT INTO sites (
+                id, name, host, upstream_url, mode, block_threshold, preserve_host, enabled, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               host = excluded.host,
+               upstream_url = excluded.upstream_url,
+               mode = excluded.mode,
+               block_threshold = excluded.block_threshold,
+               preserve_host = excluded.preserve_host,
+               enabled = excluded.enabled,
+               updated_at = excluded.updated_at",
+            params![
+                site.id,
+                site.name,
+                site.host,
+                site.upstream_url,
+                mode_opt,
+                site.block_threshold.map(f64::from),
+                if site.preserve_host { 1i64 } else { 0i64 },
+                if site.enabled { 1i64 } else { 0i64 },
+                Utc::now().to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_site(&self, id: &str) -> Result<bool, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let affected = conn.execute("DELETE FROM sites WHERE id = ?1", params![id])?;
+        Ok(affected > 0)
+    }
 }
 
 fn enum_snake_str<T: serde::Serialize>(val: &T) -> Result<String, StorageError> {
@@ -549,6 +635,26 @@ mod tests {
         assert_eq!(rules[0].name, "Block secret admin");
         assert!(store.delete_custom_rule("CUSTOM-001").unwrap());
         assert!(store.list_custom_rules().unwrap().is_empty());
+
+        // Sites
+        let site = SiteRoute {
+            id: "SITE-001".to_string(),
+            name: "Public API".to_string(),
+            host: "api.example.com".to_string(),
+            upstream_url: "http://127.0.0.1:4001".to_string(),
+            mode: Some(WafMode::Monitor),
+            block_threshold: Some(0.55),
+            preserve_host: true,
+            enabled: true,
+        };
+        store.upsert_site(&site).unwrap();
+        let sites = store.list_sites().unwrap();
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].host, "api.example.com");
+        assert_eq!(sites[0].mode, Some(WafMode::Monitor));
+        assert!((sites[0].block_threshold.unwrap() - 0.55).abs() < 0.001);
+        assert!(store.delete_site("SITE-001").unwrap());
+        assert!(store.list_sites().unwrap().is_empty());
 
         // Security events
         let ev = SecurityEvent::synthetic(

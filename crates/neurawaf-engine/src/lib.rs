@@ -104,7 +104,7 @@ impl InspectionEngine {
     }
 
     pub async fn inspect(&self, req: &InspectionRequest) -> Verdict {
-        self.inspect_with_feedback(req, true).await
+        self.inspect_with_policy(req, None, true).await
     }
 
     /// Evaluates a request through rules and AI. Pass `record_feedback = false` for dry-run
@@ -114,8 +114,18 @@ impl InspectionEngine {
         req: &InspectionRequest,
         record_feedback: bool,
     ) -> Verdict {
+        self.inspect_with_policy(req, None, record_feedback).await
+    }
+
+    /// Evaluates a request using an optional per-site [`PolicyConfig`] override.
+    pub async fn inspect_with_policy(
+        &self,
+        req: &InspectionRequest,
+        policy_override: Option<PolicyConfig>,
+        record_feedback: bool,
+    ) -> Verdict {
         let started = Instant::now();
-        let policy = self.policy();
+        let policy = policy_override.unwrap_or_else(|| self.policy());
 
         let rule_eval = self.rules.evaluate(req);
 

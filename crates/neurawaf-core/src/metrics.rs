@@ -41,6 +41,8 @@ pub struct PrometheusExtras {
     pub custom_rules_enabled: usize,
     pub ip_blocklist_size: usize,
     pub ip_allowlist_size: usize,
+    pub sites_total: usize,
+    pub sites_enabled: usize,
 }
 
 impl MetricsRegistry {
@@ -267,6 +269,20 @@ impl MetricsRegistry {
             "neurawaf_ip_list_entries{{list=\"allowlist\"}} {}",
             extras.ip_allowlist_size
         );
+
+        let _ = writeln!(
+            out,
+            "# HELP neurawaf_sites_total Total configured virtual-host site routes."
+        );
+        let _ = writeln!(out, "# TYPE neurawaf_sites_total gauge");
+        let _ = writeln!(out, "neurawaf_sites_total {}", extras.sites_total);
+
+        let _ = writeln!(
+            out,
+            "# HELP neurawaf_sites_enabled Currently active virtual-host site routes."
+        );
+        let _ = writeln!(out, "# TYPE neurawaf_sites_enabled gauge");
+        let _ = writeln!(out, "neurawaf_sites_enabled {}", extras.sites_enabled);
 
         out
     }

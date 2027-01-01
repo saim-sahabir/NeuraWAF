@@ -29,6 +29,8 @@ pub struct WafConfig {
     pub storage: StorageConfig,
     pub tls: TlsConfig,
     pub alerts: AlertsConfig,
+    /// Optional multi-host virtual-host routing rules with per-site WAF policy overrides.
+    pub sites: Vec<SiteRoute>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -248,6 +250,141 @@ impl Default for AlertsConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SiteRoute {
+    /// Unique identifier for this site route (auto-generated if omitted).
+    pub id: String,
+    /// Human-readable display name (e.g. "Public API", "Marketing Site").
+    pub name: String,
+    /// Hostname or wildcard pattern matched against HTTP `Host` / `:authority` (e.g. `api.example.com`, `*.app.example.com`).
+    pub host: String,
+    /// Target upstream origin URL (e.g. `http://127.0.0.1:4001`).
+    pub upstream_url: String,
+    /// Optional per-site enforcement mode override; inherits global policy mode when omitted.
+    pub mode: Option<WafMode>,
+    /// Optional per-site block threshold override (0.0 - 1.0); inherits global threshold when omitted.
+    pub block_threshold: Option<f32>,
+    /// Forward the original client `Host` header to the upstream backend.
+    pub preserve_host: bool,
+    /// Whether this virtual-host route is active.
+    pub enabled: bool,
+}
+
+impl Default for SiteRoute {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            host: String::new(),
+            upstream_url: String::new(),
+            mode: None,
+            block_threshold: None,
+            preserve_host: true,
+            enabled: true,
+        }
+    }
+}
+
+impl SiteRoute {
+    /// Validates this site route's hostname, upstream URL, and optional policy overrides.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let host = normalize_host(&self.host);
+        if host.is_empty() || host == "*" || host == "*." {
+            return Err(ConfigError::Validation(
+                "site.host must be a valid hostname or wildcard pattern (e.g. api.example.com or *.example.com)"
+                    .to_string(),
+            ));
+        }
+        if let Some(suffix) = host.strip_prefix("*.") {
+            if suffix.is_empty() || suffix.contains('*') || suffix.starts_with('.') {
+                return Err(ConfigError::Validation(format!(
+                    "invalid wildcard site.host '{}'",
+                    self.host
+                )));
+            }
+        } else if host.contains('*') {
+            return Err(ConfigError::Validation(format!(
+                "wildcard '*' is only allowed as a leading '*.domain' prefix in site.host '{}'",
+                self.host
+            )));
+        }
+        let upstream = self.upstream_url.trim();
+        if !upstream.starts_with("http://") && !upstream.starts_with("https://") {
+            return Err(ConfigError::Validation(format!(
+                "site.upstream_url '{}' must start with http:// or https://",
+                self.upstream_url
+            )));
+        }
+        if let Some(th) = self.block_threshold {
+            if !(0.0..=1.0).contains(&th) {
+                return Err(ConfigError::Validation(
+                    "site.block_threshold must be between 0.0 and 1.0".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Computes the effective WAF policy for this site by overlaying site overrides onto `global`.
+    pub fn effective_policy(&self, global: &PolicyConfig) -> PolicyConfig {
+        let mut effective = global.clone();
+        if let Some(mode) = self.mode {
+            effective.mode = mode;
+        }
+        if let Some(th) = self.block_threshold {
+            effective.block_threshold = th;
+        }
+        effective
+    }
+
+    /// Returns a specificity rank if this site matches `normalized_host`.
+    /// Exact matches return `(2, len)` and wildcard `*.suffix` matches return `(1, suffix.len())`.
+    pub fn match_specificity(&self, normalized_host: &str) -> Option<(u8, usize)> {
+        if !self.enabled || normalized_host.is_empty() {
+            return None;
+        }
+        let pattern = normalize_host(&self.host);
+        if pattern == normalized_host {
+            return Some((2, pattern.len()));
+        }
+        if let Some(suffix) = pattern.strip_prefix("*.") {
+            if normalized_host.len() > suffix.len() + 1
+                && normalized_host.ends_with(suffix)
+                && normalized_host.as_bytes()[normalized_host.len() - suffix.len() - 1] == b'.'
+            {
+                return Some((1, suffix.len()));
+            }
+        }
+        None
+    }
+}
+
+/// Normalizes an HTTP `Host` header or site pattern by stripping whitespace, optional `:port`,
+/// trailing dot, and lowercasing ASCII characters.
+pub fn normalize_host(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let without_port = if let Some(rest) = trimmed.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((ipv6, _)) => ipv6,
+            None => trimmed,
+        }
+    } else if let Some((host, port)) = trimmed.rsplit_once(':') {
+        if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
+            host
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+
+    without_port.trim_end_matches('.').to_ascii_lowercase()
+}
+
 impl WafConfig {
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let path_ref = path.as_ref();
@@ -334,6 +471,9 @@ impl WafConfig {
             return Err(ConfigError::Validation(
                 "alerts.min_score must be between 0.0 and 1.0".to_string(),
             ));
+        }
+        for site in &self.sites {
+            site.validate()?;
         }
         Ok(())
     }

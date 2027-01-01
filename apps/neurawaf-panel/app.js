@@ -18,6 +18,10 @@
       title: "AI Defense",
       subtitle: "Behavioral bot profiling, LLM prompt-injection guardrails, and adaptive endpoint baselines",
     },
+    sites: {
+      title: "Sites & Upstreams",
+      subtitle: "Route multiple domains and wildcard hosts to dedicated upstreams with per-site WAF policies",
+    },
     policy: {
       title: "Policy & Access",
       subtitle: "Tune live enforcement thresholds and manage IP blocklists/allowlists",
@@ -112,6 +116,8 @@
     },
     ipLists: { blocklist: [], allowlist: [] },
     customRules: [],
+    sites: [],
+    defaultUpstream: "",
     builtinRuleCount: 10,
     activeDrawerEvent: null,
     refreshTimer: null,
@@ -854,6 +860,98 @@
     }
   }
 
+  function renderSites(sites, defaultUpstream) {
+    state.sites = Array.isArray(sites) ? sites : [];
+    state.defaultUpstream = defaultUpstream || state.defaultUpstream || "—";
+
+    const enabledCount = state.sites.filter((s) => s.enabled).length;
+    $("nav-sites-count").textContent = String(state.sites.length);
+    $("sites-summary-meta").textContent = `${enabledCount}/${state.sites.length} active · fallback ready`;
+    $("sites-default-upstream").textContent = state.defaultUpstream;
+
+    const container = $("sites-list");
+    container.replaceChildren();
+
+    if (state.sites.length === 0) {
+      container.appendChild(
+        el("p", "empty-state", "No virtual-host routes configured yet. All traffic routes to the default upstream.")
+      );
+      return;
+    }
+
+    state.sites.forEach((site) => {
+      const card = el("div", site.enabled ? "rule-card" : "rule-card is-disabled");
+
+      const head = el("div", "rule-card-head");
+      const titleGroup = el("div", "rule-title-group");
+      titleGroup.appendChild(el("span", "rule-name", site.name || site.host));
+      titleGroup.appendChild(el("span", "mono rule-id", site.id));
+      head.appendChild(titleGroup);
+
+      const modeLabel = site.mode
+        ? site.mode === "block"
+          ? "Block Override"
+          : "Monitor Override"
+        : "Global Policy";
+      const modeBadgeCls =
+        site.mode === "block"
+          ? "badge badge-block"
+          : site.mode === "monitor"
+            ? "badge badge-monitor"
+            : "badge badge-allow";
+      head.appendChild(el("span", modeBadgeCls, modeLabel));
+      card.appendChild(head);
+
+      card.appendChild(el("div", "mono rule-pattern", `${site.host}  →  ${site.upstream_url}`));
+
+      const foot = el("div", "rule-card-foot");
+      const tags = el("div", "rule-meta-tags");
+      if (site.block_threshold !== null && site.block_threshold !== undefined) {
+        tags.appendChild(el("span", "signal-tag", `threshold=${Number(site.block_threshold).toFixed(2)}`));
+      } else {
+        tags.appendChild(el("span", "signal-tag", "threshold=global"));
+      }
+      tags.appendChild(el("span", "signal-tag", site.preserve_host ? "preserve_host=on" : "preserve_host=off"));
+      foot.appendChild(tags);
+
+      const actions = el("div", "rule-actions");
+      const toggleBtn = el("button", "btn btn-secondary btn-xs", site.enabled ? "Disable" : "Enable");
+      toggleBtn.type = "button";
+      toggleBtn.addEventListener("click", async () => {
+        try {
+          await apiFetch(`/__neurawaf/api/sites/${encodeURIComponent(site.id)}`, {
+            method: "PATCH",
+            body: JSON.stringify({ enabled: !site.enabled }),
+          });
+          showToast(`${site.enabled ? "Disabled" : "Enabled"} site ${site.host}`);
+          refreshAll(false);
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+      actions.appendChild(toggleBtn);
+
+      const delBtn = el("button", "ip-remove-btn", "Delete");
+      delBtn.type = "button";
+      delBtn.addEventListener("click", async () => {
+        try {
+          await apiFetch(`/__neurawaf/api/sites/${encodeURIComponent(site.id)}`, {
+            method: "DELETE",
+          });
+          showToast(`Deleted site ${site.host}`);
+          refreshAll(false);
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+      actions.appendChild(delBtn);
+
+      foot.appendChild(actions);
+      card.appendChild(foot);
+      container.appendChild(card);
+    });
+  }
+
   function syncAlertsForm(alerts) {
     if (!alerts) return;
     $("alerts-enabled").checked = Boolean(alerts.enabled);
@@ -890,6 +988,7 @@
       renderEvents();
       renderIpLists(ipLists);
       renderCustomRules(snapshot.custom_rules, snapshot.builtin_rule_count);
+      renderSites(snapshot.sites, health.upstream);
       renderAiIntel(snapshot.ai_intel);
       if (forcePolicySync || !state.policyDirty) {
         syncPolicyForm(policyPayload.policy);
@@ -1024,8 +1123,10 @@
 
     $("playground-form").addEventListener("submit", async (e) => {
       e.preventDefault();
+      const hostVal = $("pg-host") ? $("pg-host").value.trim() : "";
       const payload = {
         method: $("pg-method").value,
+        host: hostVal || null,
         path: $("pg-path").value.trim() || "/",
         query: $("pg-query").value.trim() || null,
         user_agent: $("pg-ua").value.trim() || null,
@@ -1037,6 +1138,38 @@
           body: JSON.stringify(payload),
         });
         renderPlaygroundVerdict(verdict);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+
+    // Multi-Host Virtual Site form
+    $("site-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const rawMode = $("site-mode").value.trim();
+      const rawThreshold = $("site-threshold").value.trim();
+      const payload = {
+        name: $("site-name").value.trim(),
+        host: $("site-host").value.trim(),
+        upstream_url: $("site-upstream").value.trim(),
+        mode: rawMode || null,
+        block_threshold: rawThreshold === "" ? null : Number(rawThreshold),
+        preserve_host: $("site-preserve-host").checked,
+        enabled: true,
+      };
+      try {
+        const created = await apiFetch("/__neurawaf/api/sites", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        $("site-name").value = "";
+        $("site-host").value = "";
+        $("site-upstream").value = "";
+        $("site-mode").value = "";
+        $("site-threshold").value = "";
+        $("site-preserve-host").checked = true;
+        showToast(`Added site route ${created.host}`);
+        refreshAll(false);
       } catch (err) {
         showToast(err.message, true);
       }

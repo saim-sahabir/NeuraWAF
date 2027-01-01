@@ -11,7 +11,7 @@ use axum::response::IntoResponse;
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use chrono::Utc;
-use neurawaf_core::config::{AlertsConfig, PolicyConfig, WafConfig};
+use neurawaf_core::config::{AlertsConfig, PolicyConfig, SiteRoute, WafConfig, WafMode};
 use neurawaf_core::events::{EventLog, SecurityEvent};
 use neurawaf_core::metrics::{MetricsRegistry, PrometheusExtras};
 use neurawaf_core::models::{
@@ -30,6 +30,7 @@ use crate::alerts::AlertDispatcher;
 use crate::auth::{AuthManager, LoginError};
 use crate::panel;
 use crate::rate_limit::IpRateLimiter;
+use crate::sites::SiteRouter;
 
 const DEFAULT_EVENT_LOG_CAPACITY: usize = 250;
 
@@ -37,6 +38,7 @@ const DEFAULT_EVENT_LOG_CAPACITY: usize = 250;
 pub struct AppState {
     pub config: Arc<WafConfig>,
     pub engine: Arc<InspectionEngine>,
+    pub sites: Arc<SiteRouter>,
     pub rate_limiter: Arc<IpRateLimiter>,
     pub access_control: Arc<IpAccessControl>,
     pub auth: Arc<AuthManager>,
@@ -51,6 +53,7 @@ impl AppState {
     pub fn from_config(config: WafConfig) -> anyhow::Result<Self> {
         config.validate()?;
         let engine = InspectionEngine::new(config.policy.clone(), &config.ai);
+        let sites = SiteRouter::new(config.server.upstream_url.clone(), config.sites.clone());
         let rate_limiter = IpRateLimiter::new(&config.rate_limit);
         let access_control = IpAccessControl::new();
         let auth = AuthManager::from_config(&config.auth);
@@ -80,6 +83,16 @@ impl AppState {
             let custom_count = saved_rules.len();
             engine.load_custom_rules(saved_rules);
 
+            let saved_sites = store.list_sites()?;
+            if !saved_sites.is_empty() {
+                sites.load_sites(saved_sites);
+            } else if !config.sites.is_empty() {
+                for site in sites.list() {
+                    let _ = store.upsert_site(&site);
+                }
+            }
+            let site_count = sites.list().len();
+
             let saved_events = store.load_recent_events(DEFAULT_EVENT_LOG_CAPACITY)?;
             let events_count = saved_events.len();
             events.seed(saved_events);
@@ -87,6 +100,7 @@ impl AppState {
             info!(
                 db_path = %store.path_label(),
                 custom_rules = custom_count,
+                sites = site_count,
                 restored_events = events_count,
                 "Hydrated NeuraWAF state from SQLite storage"
             );
@@ -106,6 +120,7 @@ impl AppState {
         Ok(Self {
             config: Arc::new(config),
             engine: Arc::new(engine),
+            sites: Arc::new(sites),
             rate_limiter: Arc::new(rate_limiter),
             access_control: Arc::new(access_control),
             auth: Arc::new(auth),
@@ -155,6 +170,14 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/__neurawaf/api/rules/{id}",
             patch(patch_rule_handler).delete(delete_rule_handler),
+        )
+        .route(
+            "/__neurawaf/api/sites",
+            get(list_sites_handler).post(create_site_handler),
+        )
+        .route(
+            "/__neurawaf/api/sites/{id}",
+            patch(patch_site_handler).delete(delete_site_handler),
         )
         .route(
             "/__neurawaf/api/alerts",
@@ -351,6 +374,7 @@ async fn overview_handler(State(state): State<AppState>) -> impl IntoResponse {
         "ip_lists": state.access_control.snapshot(),
         "builtin_rule_count": state.engine.builtin_rule_count(),
         "custom_rules": state.engine.list_custom_rules(),
+        "sites": state.sites.list(),
         "ai_intel": state.engine.ai_intel_snapshot(25),
     }))
 }
@@ -362,11 +386,14 @@ async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
 async fn prometheus_handler(State(state): State<AppState>) -> Response<Body> {
     let rules = state.engine.list_custom_rules();
     let ips = state.access_control.snapshot();
+    let sites = state.sites.list();
     let extras = PrometheusExtras {
         custom_rules_total: rules.len(),
         custom_rules_enabled: rules.iter().filter(|r| r.enabled).count(),
         ip_blocklist_size: ips.blocklist.len(),
         ip_allowlist_size: ips.allowlist.len(),
+        sites_total: sites.len(),
+        sites_enabled: sites.iter().filter(|s| s.enabled).count(),
     };
     let body = state.metrics.render_prometheus(extras);
     (
@@ -680,6 +707,107 @@ async fn delete_rule_handler(
     (StatusCode::OK, Json(json!({ "deleted": true, "id": id }))).into_response()
 }
 
+async fn list_sites_handler(State(state): State<AppState>) -> impl IntoResponse {
+    Json(json!({
+        "default_upstream": state.sites.default_upstream(),
+        "sites": state.sites.list(),
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateSiteRequest {
+    id: Option<String>,
+    #[serde(default)]
+    name: String,
+    host: String,
+    upstream_url: String,
+    #[serde(default)]
+    mode: Option<WafMode>,
+    #[serde(default)]
+    block_threshold: Option<f32>,
+    #[serde(default = "default_true")]
+    preserve_host: bool,
+    #[serde(default = "default_true")]
+    enabled: bool,
+}
+
+async fn create_site_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<CreateSiteRequest>,
+) -> Response<Body> {
+    let site = SiteRoute {
+        id: payload.id.unwrap_or_default(),
+        name: payload.name,
+        host: payload.host,
+        upstream_url: payload.upstream_url,
+        mode: payload.mode,
+        block_threshold: payload.block_threshold,
+        preserve_host: payload.preserve_host,
+        enabled: payload.enabled,
+    };
+
+    match state.sites.upsert(site) {
+        Ok(saved) => {
+            if let Some(store) = &state.storage {
+                if let Err(err) = store.upsert_site(&saved) {
+                    warn!(error = %err, site_id = %saved.id, "Failed persisting site route to SQLite");
+                }
+            }
+            info!(
+                site_id = %saved.id,
+                host = %saved.host,
+                upstream = %saved.upstream_url,
+                "Saved virtual-host site route"
+            );
+            (StatusCode::CREATED, Json(saved)).into_response()
+        }
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct PatchSiteRequest {
+    enabled: bool,
+}
+
+async fn patch_site_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(payload): Json<PatchSiteRequest>,
+) -> Response<Body> {
+    match state.sites.set_enabled(&id, payload.enabled) {
+        Ok(updated) => {
+            if let Some(store) = &state.storage {
+                if let Err(err) = store.upsert_site(&updated) {
+                    warn!(error = %err, site_id = %updated.id, "Failed updating site route in SQLite");
+                }
+            }
+            (StatusCode::OK, Json(updated)).into_response()
+        }
+        Err(err) => (StatusCode::NOT_FOUND, Json(json!({ "error": err }))).into_response(),
+    }
+}
+
+async fn delete_site_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response<Body> {
+    if !state.sites.delete(&id) {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("site '{id}' not found") })),
+        )
+            .into_response();
+    }
+    if let Some(store) = &state.storage {
+        if let Err(err) = store.delete_site(&id) {
+            warn!(error = %err, site_id = %id, "Failed deleting site route from SQLite");
+        }
+    }
+    info!(site_id = %id, "Deleted virtual-host site route");
+    (StatusCode::OK, Json(json!({ "deleted": true, "id": id }))).into_response()
+}
+
 async fn ai_intel_handler(State(state): State<AppState>) -> impl IntoResponse {
     Json(state.engine.ai_intel_snapshot(50))
 }
@@ -715,6 +843,7 @@ async fn reset_ip_behavior_handler(
 #[derive(Debug, Deserialize)]
 struct DryRunInspectPayload {
     method: Option<String>,
+    host: Option<String>,
     path: String,
     query: Option<String>,
     user_agent: Option<String>,
@@ -731,6 +860,17 @@ async fn dry_run_inspect_handler(
             headers.insert("user-agent".to_string(), ua);
         }
     }
+    if let Some(ref host) = payload.host {
+        if !host.trim().is_empty() {
+            headers.insert("host".to_string(), host.trim().to_string());
+        }
+    }
+
+    let resolved = state.sites.resolve(payload.host.as_deref());
+    let policy_override = resolved
+        .site
+        .as_ref()
+        .map(|s| s.effective_policy(&state.engine.policy()));
 
     let req = InspectionRequest::new(
         IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -740,12 +880,18 @@ async fn dry_run_inspect_handler(
         headers,
         payload.body.unwrap_or_default(),
     );
-    let verdict = state.engine.inspect_with_feedback(&req, false).await;
+    let verdict = state
+        .engine
+        .inspect_with_policy(&req, policy_override, false)
+        .await;
     Json(verdict)
 }
 
 async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response<Body> {
     let client_ip = extract_client_ip(&req);
+    let request_host = extract_request_host(&req);
+    let resolved = state.sites.resolve(request_host.as_deref());
+    let site_label = resolved.site_label().to_string();
     let method_str = req.method().as_str().to_string();
     let path_str = req.uri().path().to_string();
     let query_opt = req.uri().query().map(ToString::to_string);
@@ -764,17 +910,18 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response<
             Decision::Block,
             "Client IP matched runtime blocklist",
         ));
-        warn!(request_id = %req_id, client_ip = %client_ip, "Blocked request from blocklisted IP");
+        warn!(request_id = %req_id, client_ip = %client_ip, site = %site_label, "Blocked request from blocklisted IP");
         let mut resp = (
             StatusCode::FORBIDDEN,
             Json(json!({
                 "error": "ip_blocklisted",
                 "request_id": req_id,
+                "site": site_label,
                 "message": "Client IP is explicitly blocked by NeuraWAF",
             })),
         )
             .into_response();
-        attach_waf_headers(resp.headers_mut(), &req_id, "block");
+        attach_waf_headers(resp.headers_mut(), &req_id, "block", &site_label);
         return resp;
     }
 
@@ -796,12 +943,13 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response<
                     rate_status.retry_after_secs
                 ),
             ));
-            warn!(client_ip = %client_ip, retry_after = rate_status.retry_after_secs, "Rate limit exceeded");
+            warn!(client_ip = %client_ip, site = %site_label, retry_after = rate_status.retry_after_secs, "Rate limit exceeded");
             let mut resp = (
                 StatusCode::TOO_MANY_REQUESTS,
                 Json(json!({
                     "error": "rate_limit_exceeded",
                     "request_id": req_id,
+                    "site": site_label,
                     "message": "Too many requests from this client IP",
                     "retry_after_secs": rate_status.retry_after_secs,
                 })),
@@ -810,7 +958,7 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response<
             if let Ok(val) = HeaderValue::from_str(&rate_status.retry_after_secs.to_string()) {
                 resp.headers_mut().insert(header::RETRY_AFTER, val);
             }
-            attach_waf_headers(resp.headers_mut(), &req_id, "rate_limited");
+            attach_waf_headers(resp.headers_mut(), &req_id, "rate_limited", &site_label);
             return resp;
         }
     }
@@ -821,7 +969,7 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response<
     let body_bytes = match to_bytes(body, max_body).await {
         Ok(b) => b,
         Err(err) => {
-            warn!(client_ip = %client_ip, error = %err, "Request body exceeded configured limit");
+            warn!(client_ip = %client_ip, site = %site_label, error = %err, "Request body exceeded configured limit");
             return (
                 StatusCode::PAYLOAD_TOO_LARGE,
                 Json(json!({
@@ -867,8 +1015,16 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response<
             body_str,
         );
 
-        // 4. Hybrid rule + AI threat inspection
-        let verdict = state.engine.inspect(&inspection_req).await;
+        let policy_override = resolved
+            .site
+            .as_ref()
+            .map(|s| s.effective_policy(&state.engine.policy()));
+
+        // 4. Hybrid rule + AI threat inspection (respecting per-site policy overrides)
+        let verdict = state
+            .engine
+            .inspect_with_policy(&inspection_req, policy_override, true)
+            .await;
         state.metrics.record_verdict(&verdict);
         state.record_event(SecurityEvent::from_verdict(&inspection_req, &verdict));
 
@@ -877,6 +1033,7 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response<
                 warn!(
                     request_id = %verdict.request_id,
                     client_ip = %client_ip,
+                    site = %site_label,
                     method = %parts.method,
                     path = %parts.uri.path(),
                     combined_score = verdict.combined_score,
@@ -891,6 +1048,7 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response<
                     Json(json!({
                         "error": "blocked_by_neurawaf",
                         "request_id": verdict.request_id,
+                        "site": site_label,
                         "score": verdict.combined_score,
                         "rule_score": verdict.rule_score,
                         "ai_score": verdict.ai_score,
@@ -899,13 +1057,19 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response<
                     })),
                 )
                     .into_response();
-                attach_waf_headers(resp.headers_mut(), &verdict.request_id, "block");
+                attach_waf_headers(
+                    resp.headers_mut(),
+                    &verdict.request_id,
+                    "block",
+                    &site_label,
+                );
                 return resp;
             }
             Decision::MonitorFlag => {
                 warn!(
                     request_id = %verdict.request_id,
                     client_ip = %client_ip,
+                    site = %site_label,
                     method = %parts.method,
                     path = %parts.uri.path(),
                     combined_score = verdict.combined_score,
@@ -917,6 +1081,7 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response<
                 info!(
                     request_id = %verdict.request_id,
                     client_ip = %client_ip,
+                    site = %site_label,
                     method = %parts.method,
                     path = %parts.uri.path(),
                     combined_score = verdict.combined_score,
@@ -928,8 +1093,8 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response<
         }
     };
 
-    // 5. Forward approved request to upstream origin
-    let upstream_base = state.config.server.upstream_url.trim_end_matches('/');
+    // 5. Forward approved request to resolved virtual-host or default upstream origin
+    let upstream_base = resolved.upstream_url.trim_end_matches('/');
     let path_and_query = parts
         .uri
         .path_and_query()
@@ -942,12 +1107,14 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response<
     let mut outbound = state.http_client.request(reqwest_method, &target_url);
 
     for (name, value) in &parts.headers {
-        if !is_hop_by_hop(name.as_str()) && !name.as_str().eq_ignore_ascii_case("host") {
+        let is_host = name.as_str().eq_ignore_ascii_case("host");
+        if !is_hop_by_hop(name.as_str()) && (!is_host || resolved.preserve_host) {
             outbound = outbound.header(name.as_str(), value.as_bytes());
         }
     }
     outbound = outbound
         .header("x-neurawaf-request-id", &request_id)
+        .header("x-neurawaf-site", &site_label)
         .header("x-forwarded-for", client_ip.to_string())
         .body(body_bytes);
 
@@ -957,6 +1124,7 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response<
             state.metrics.record_upstream_error();
             error!(
                 request_id = %request_id,
+                site = %site_label,
                 target_url = %target_url,
                 error = %err,
                 "Failed to forward request to upstream"
@@ -966,10 +1134,16 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response<
                 Json(json!({
                     "error": "upstream_unreachable",
                     "request_id": request_id,
+                    "site": site_label,
                 })),
             )
                 .into_response();
-            attach_waf_headers(resp.headers_mut(), &request_id, "upstream_error");
+            attach_waf_headers(
+                resp.headers_mut(),
+                &request_id,
+                "upstream_error",
+                &site_label,
+            );
             return resp;
         }
     };
@@ -981,7 +1155,7 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response<
         Ok(b) => b,
         Err(err) => {
             state.metrics.record_upstream_error();
-            error!(request_id = %request_id, error = %err, "Failed reading upstream body");
+            error!(request_id = %request_id, site = %site_label, error = %err, "Failed reading upstream body");
             return (
                 StatusCode::BAD_GATEWAY,
                 Json(json!({
@@ -1009,8 +1183,27 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response<
         }
     }
 
-    attach_waf_headers(response.headers_mut(), &request_id, decision_label);
+    attach_waf_headers(
+        response.headers_mut(),
+        &request_id,
+        decision_label,
+        &site_label,
+    );
     response
+}
+
+fn extract_request_host(req: &Request) -> Option<String> {
+    if let Some(host_val) = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+    {
+        let trimmed = host_val.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    req.uri().host().map(ToString::to_string)
 }
 
 fn extract_client_ip(req: &Request) -> IpAddr {
@@ -1033,12 +1226,20 @@ fn extract_client_ip(req: &Request) -> IpAddr {
     IpAddr::V4(Ipv4Addr::LOCALHOST)
 }
 
-fn attach_waf_headers(headers: &mut axum::http::HeaderMap, request_id: &str, decision: &str) {
+fn attach_waf_headers(
+    headers: &mut axum::http::HeaderMap,
+    request_id: &str,
+    decision: &str,
+    site: &str,
+) {
     if let Ok(id_val) = HeaderValue::from_str(request_id) {
         headers.insert(HeaderName::from_static("x-neurawaf-request-id"), id_val);
     }
     if let Ok(dec_val) = HeaderValue::from_str(decision) {
         headers.insert(HeaderName::from_static("x-neurawaf-decision"), dec_val);
+    }
+    if let Ok(site_val) = HeaderValue::from_str(site) {
+        headers.insert(HeaderName::from_static("x-neurawaf-site"), site_val);
     }
 }
 
