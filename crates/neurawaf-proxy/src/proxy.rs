@@ -11,9 +11,9 @@ use axum::response::IntoResponse;
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use chrono::Utc;
-use neurawaf_core::config::{PolicyConfig, WafConfig};
+use neurawaf_core::config::{AlertsConfig, PolicyConfig, WafConfig};
 use neurawaf_core::events::{EventLog, SecurityEvent};
-use neurawaf_core::metrics::MetricsRegistry;
+use neurawaf_core::metrics::{MetricsRegistry, PrometheusExtras};
 use neurawaf_core::models::{
     CustomRule, CustomRuleAction, Decision, InspectionRequest, RuleTarget, ThreatCategory,
 };
@@ -26,6 +26,7 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::access_control::{IpAccessControl, IpAccessDecision};
+use crate::alerts::AlertDispatcher;
 use crate::auth::{AuthManager, LoginError};
 use crate::panel;
 use crate::rate_limit::IpRateLimiter;
@@ -39,6 +40,7 @@ pub struct AppState {
     pub rate_limiter: Arc<IpRateLimiter>,
     pub access_control: Arc<IpAccessControl>,
     pub auth: Arc<AuthManager>,
+    pub alerts: Arc<AlertDispatcher>,
     pub storage: Option<Arc<Storage>>,
     pub metrics: Arc<MetricsRegistry>,
     pub events: Arc<EventLog>,
@@ -52,6 +54,7 @@ impl AppState {
         let rate_limiter = IpRateLimiter::new(&config.rate_limit);
         let access_control = IpAccessControl::new();
         let auth = AuthManager::from_config(&config.auth);
+        let alerts = AlertDispatcher::new(config.alerts.clone());
         let events = EventLog::new(DEFAULT_EVENT_LOG_CAPACITY);
 
         let storage = if config.storage.enabled {
@@ -59,6 +62,10 @@ impl AppState {
 
             if let Some(saved_policy) = store.load_policy()? {
                 let _ = engine.update_policy(saved_policy);
+            }
+
+            if let Some(saved_alerts) = store.load_alerts_config()? {
+                let _ = alerts.update_config(saved_alerts);
             }
 
             let saved_ips = store.load_ip_lists()?;
@@ -102,6 +109,7 @@ impl AppState {
             rate_limiter: Arc::new(rate_limiter),
             access_control: Arc::new(access_control),
             auth: Arc::new(auth),
+            alerts: Arc::new(alerts),
             storage,
             metrics: Arc::new(MetricsRegistry::new()),
             events: Arc::new(events),
@@ -115,6 +123,8 @@ impl AppState {
                 warn!(error = %err, "Failed persisting security event to SQLite");
             }
         }
+        self.alerts
+            .notify_if_needed(event.clone(), Arc::clone(&self.metrics));
         self.events.push(event);
     }
 }
@@ -122,6 +132,7 @@ impl AppState {
 pub fn build_router(state: AppState) -> Router {
     let protected_control_plane = Router::new()
         .route("/__neurawaf/metrics", get(metrics_handler))
+        .route("/__neurawaf/prometheus", get(prometheus_handler))
         .route("/__neurawaf/api/overview", get(overview_handler))
         .route(
             "/__neurawaf/api/events",
@@ -145,6 +156,11 @@ pub fn build_router(state: AppState) -> Router {
             "/__neurawaf/api/rules/{id}",
             patch(patch_rule_handler).delete(delete_rule_handler),
         )
+        .route(
+            "/__neurawaf/api/alerts",
+            get(get_alerts_handler).put(update_alerts_handler),
+        )
+        .route("/__neurawaf/api/alerts/test", post(test_alert_handler))
         .route("/__neurawaf/api/inspect", post(dry_run_inspect_handler))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -199,6 +215,7 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
         "version": env!("CARGO_PKG_VERSION"),
         "auth_enabled": state.auth.is_enabled(),
         "storage_enabled": state.storage.is_some(),
+        "tls_enabled": state.config.tls.enabled,
     }))
 }
 
@@ -318,11 +335,13 @@ async fn overview_handler(State(state): State<AppState>) -> impl IntoResponse {
             "ai_analyzer": state.engine.analyzer_name(),
             "upstream": state.config.server.upstream_url,
             "auth_enabled": state.auth.is_enabled(),
+            "tls_enabled": state.config.tls.enabled,
         },
         "storage": storage_info,
         "metrics": state.metrics.snapshot(),
         "events": state.events.list(100, None),
         "policy": state.engine.policy(),
+        "alerts": state.alerts.config(),
         "rate_limit": state.config.rate_limit,
         "ip_lists": state.access_control.snapshot(),
         "builtin_rule_count": state.engine.builtin_rule_count(),
@@ -332,6 +351,65 @@ async fn overview_handler(State(state): State<AppState>) -> impl IntoResponse {
 
 async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
     Json(state.metrics.snapshot())
+}
+
+async fn prometheus_handler(State(state): State<AppState>) -> Response<Body> {
+    let rules = state.engine.list_custom_rules();
+    let ips = state.access_control.snapshot();
+    let extras = PrometheusExtras {
+        custom_rules_total: rules.len(),
+        custom_rules_enabled: rules.iter().filter(|r| r.enabled).count(),
+        ip_blocklist_size: ips.blocklist.len(),
+        ip_allowlist_size: ips.allowlist.len(),
+    };
+    let body = state.metrics.render_prometheus(extras);
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
+        .into_response()
+}
+
+async fn get_alerts_handler(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.alerts.config())
+}
+
+async fn update_alerts_handler(
+    State(state): State<AppState>,
+    Json(next_alerts): Json<AlertsConfig>,
+) -> Response<Body> {
+    match state.alerts.update_config(next_alerts) {
+        Ok(updated) => {
+            if let Some(store) = &state.storage {
+                if let Err(err) = store.save_alerts_config(&updated) {
+                    warn!(error = %err, "Failed persisting alerts config to SQLite");
+                }
+            }
+            info!(
+                enabled = updated.enabled,
+                format = ?updated.format,
+                min_score = updated.min_score,
+                "Updated webhook alert configuration"
+            );
+            (StatusCode::OK, Json(updated)).into_response()
+        }
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+    }
+}
+
+async fn test_alert_handler(State(state): State<AppState>) -> Response<Body> {
+    match state.alerts.send_test_alert(&state.metrics).await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "delivered": true }))).into_response(),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "delivered": false, "error": err })),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Debug, Deserialize)]

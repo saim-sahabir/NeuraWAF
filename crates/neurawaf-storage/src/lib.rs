@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use neurawaf_core::config::{PolicyConfig, WafMode};
+use neurawaf_core::config::{AlertFormat, AlertsConfig, PolicyConfig, WafMode};
 use neurawaf_core::events::SecurityEvent;
 use neurawaf_core::models::{
     CustomRule, CustomRuleAction, Decision, RuleTarget, ThreatCategory, ThreatFinding,
@@ -132,7 +132,83 @@ impl Storage {
                 ON security_events (seq DESC);
             CREATE INDEX IF NOT EXISTS idx_security_events_decision
                 ON security_events (decision, seq DESC);
+
+            CREATE TABLE IF NOT EXISTS alerts_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                enabled INTEGER NOT NULL,
+                format TEXT NOT NULL,
+                webhook_url TEXT,
+                webhook_url_env TEXT NOT NULL,
+                min_score REAL NOT NULL,
+                cooldown_secs INTEGER NOT NULL,
+                alert_on_rate_limit INTEGER NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             ",
+        )?;
+        Ok(())
+    }
+
+    pub fn load_alerts_config(&self) -> Result<Option<AlertsConfig>, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let row = conn
+            .query_row(
+                "SELECT enabled, format, webhook_url, webhook_url_env, min_score, cooldown_secs, alert_on_rate_limit
+                 FROM alerts_config WHERE id = 1",
+                [],
+                |r| {
+                    let fmt_str: String = r.get(1)?;
+                    let format = match fmt_str.as_str() {
+                        "slack" => AlertFormat::Slack,
+                        "discord" => AlertFormat::Discord,
+                        _ => AlertFormat::Generic,
+                    };
+                    Ok(AlertsConfig {
+                        enabled: r.get::<_, i64>(0)? != 0,
+                        format,
+                        webhook_url: r.get(2)?,
+                        webhook_url_env: r.get(3)?,
+                        min_score: r.get::<_, f64>(4)? as f32,
+                        cooldown_secs: r.get::<_, i64>(5)?.max(0) as u64,
+                        alert_on_rate_limit: r.get::<_, i64>(6)? != 0,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn save_alerts_config(&self, cfg: &AlertsConfig) -> Result<(), StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let fmt_str = match cfg.format {
+            AlertFormat::Generic => "generic",
+            AlertFormat::Slack => "slack",
+            AlertFormat::Discord => "discord",
+        };
+        conn.execute(
+            "INSERT INTO alerts_config (
+                id, enabled, format, webhook_url, webhook_url_env, min_score,
+                cooldown_secs, alert_on_rate_limit, updated_at
+             ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+               enabled = excluded.enabled,
+               format = excluded.format,
+               webhook_url = excluded.webhook_url,
+               webhook_url_env = excluded.webhook_url_env,
+               min_score = excluded.min_score,
+               cooldown_secs = excluded.cooldown_secs,
+               alert_on_rate_limit = excluded.alert_on_rate_limit,
+               updated_at = excluded.updated_at",
+            params![
+                if cfg.enabled { 1i64 } else { 0i64 },
+                fmt_str,
+                cfg.webhook_url,
+                cfg.webhook_url_env,
+                cfg.min_score as f64,
+                cfg.cooldown_secs as i64,
+                if cfg.alert_on_rate_limit { 1i64 } else { 0i64 },
+                Utc::now().to_rfc3339(),
+            ],
         )?;
         Ok(())
     }

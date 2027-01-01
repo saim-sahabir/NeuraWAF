@@ -27,6 +27,8 @@ pub struct WafConfig {
     pub rate_limit: RateLimitConfig,
     pub auth: AuthConfig,
     pub storage: StorageConfig,
+    pub tls: TlsConfig,
+    pub alerts: AlertsConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -184,6 +186,59 @@ impl Default for StorageConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct TlsConfig {
+    /// Enable native HTTPS/TLS termination using rustls.
+    pub enabled: bool,
+    /// Path to PEM-encoded certificate chain file.
+    pub cert_path: Option<String>,
+    /// Path to PEM-encoded private key file (PKCS#8, RSA, or EC).
+    pub key_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertFormat {
+    #[default]
+    Generic,
+    Slack,
+    Discord,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AlertsConfig {
+    /// Enable asynchronous webhook alerting for detected threats.
+    pub enabled: bool,
+    /// Payload format: "generic", "slack", or "discord".
+    pub format: AlertFormat,
+    /// Direct webhook URL (or leave empty and provide via `webhook_url_env`).
+    pub webhook_url: Option<String>,
+    /// Environment variable name holding the webhook URL.
+    pub webhook_url_env: String,
+    /// Minimum combined threat score (0.0 - 1.0) required to fire an alert.
+    pub min_score: f32,
+    /// Per-(IP, path) cooldown window in seconds to suppress alert storms.
+    pub cooldown_secs: u64,
+    /// Whether to also emit webhook alerts when a client hits the IP rate limiter.
+    pub alert_on_rate_limit: bool,
+}
+
+impl Default for AlertsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            format: AlertFormat::Generic,
+            webhook_url: None,
+            webhook_url_env: "NEURAWAF_WEBHOOK_URL".to_string(),
+            min_score: 0.70,
+            cooldown_secs: 60,
+            alert_on_rate_limit: false,
+        }
+    }
+}
+
 impl WafConfig {
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let path_ref = path.as_ref();
@@ -245,6 +300,30 @@ impl WafConfig {
         if self.storage.enabled && self.storage.path.trim().is_empty() {
             return Err(ConfigError::Validation(
                 "storage.path cannot be empty when storage.enabled is true".to_string(),
+            ));
+        }
+        if self.tls.enabled {
+            if self
+                .tls
+                .cert_path
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .is_empty()
+            {
+                return Err(ConfigError::Validation(
+                    "tls.cert_path is required when tls.enabled is true".to_string(),
+                ));
+            }
+            if self.tls.key_path.as_deref().unwrap_or("").trim().is_empty() {
+                return Err(ConfigError::Validation(
+                    "tls.key_path is required when tls.enabled is true".to_string(),
+                ));
+            }
+        }
+        if !(0.0..=1.0).contains(&self.alerts.min_score) {
+            return Err(ConfigError::Validation(
+                "alerts.min_score must be between 0.0 and 1.0".to_string(),
             ));
         }
         Ok(())

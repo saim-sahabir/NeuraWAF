@@ -641,3 +641,200 @@ async fn custom_rules_and_sqlite_restart_persistence() {
     let _ = std::fs::remove_file(format!("{db_path_str}-wal"));
     let _ = std::fs::remove_file(format!("{db_path_str}-shm"));
 }
+
+#[tokio::test]
+async fn prometheus_metrics_and_webhook_alerts_end_to_end() {
+    use std::sync::{Arc, Mutex};
+
+    let upstream = spawn_mock_upstream().await;
+
+    // Spin up a local webhook receiver capturing delivered JSON payloads
+    let received: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let recv_clone = Arc::clone(&received);
+    let webhook_app = Router::new().route(
+        "/hook",
+        post(move |Json(payload): Json<Value>| {
+            let sink = Arc::clone(&recv_clone);
+            async move {
+                sink.lock().unwrap().push(payload);
+                Json(json!({ "ok": true }))
+            }
+        }),
+    );
+    let hook_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hook_addr = hook_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(hook_listener, webhook_app).await.unwrap();
+    });
+
+    let mut cfg = WafConfig::default();
+    cfg.server.upstream_url = format!("http://{upstream}");
+    cfg.storage.path = ":memory:".to_string();
+    cfg.auth = AuthConfig {
+        enabled: true,
+        username: "admin".to_string(),
+        password: Some("ops-pass".to_string()),
+        api_token: Some("prom-secret-token".to_string()),
+        ..AuthConfig::default()
+    };
+    let waf_addr = spawn_waf(cfg).await;
+    let client = reqwest::Client::new();
+
+    // 1. Configure Slack webhook alerts live via Control Plane API
+    let set_alerts = client
+        .put(format!("http://{waf_addr}/__neurawaf/api/alerts"))
+        .bearer_auth("prom-secret-token")
+        .json(&json!({
+            "enabled": true,
+            "format": "slack",
+            "webhook_url": format!("http://{hook_addr}/hook"),
+            "webhook_url_env": "NEURAWAF_WEBHOOK_URL",
+            "min_score": 0.70,
+            "cooldown_secs": 60,
+            "alert_on_rate_limit": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(set_alerts.status(), reqwest::StatusCode::OK);
+
+    // 2. Send synchronous test alert
+    let test_resp = client
+        .post(format!("http://{waf_addr}/__neurawaf/api/alerts/test"))
+        .bearer_auth("prom-secret-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(test_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(received.lock().unwrap().len(), 1);
+    assert!(received.lock().unwrap()[0]["blocks"].is_array());
+
+    // 3. Trigger a real blocked SQLi attack -> fires async Slack webhook alert
+    let sqli_resp = client
+        .get(format!(
+            "http://{waf_addr}/api/hello?id=1%27%20UNION%20SELECT%20password%20FROM%20information_schema.tables--"
+        ))
+        .header("x-forwarded-for", "198.51.100.88")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sqli_resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Wait briefly for the async webhook task to deliver
+    for _ in 0..20 {
+        if received.lock().unwrap().len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(received.lock().unwrap().len(), 2);
+    assert!(received.lock().unwrap()[1]["text"]
+        .as_str()
+        .unwrap()
+        .contains("198.51.100.88"));
+
+    // 4. Verify Prometheus endpoint requires auth and exports expected counters
+    let unauth_prom = client
+        .get(format!("http://{waf_addr}/__neurawaf/prometheus"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_prom.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let prom_resp = client
+        .get(format!("http://{waf_addr}/__neurawaf/prometheus"))
+        .bearer_auth("prom-secret-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prom_resp.status(), reqwest::StatusCode::OK);
+    assert!(prom_resp
+        .headers()
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("text/plain; version=0.0.4"));
+    let prom_body = prom_resp.text().await.unwrap();
+    assert!(prom_body.contains("neurawaf_requests_total 1"));
+    assert!(prom_body.contains("neurawaf_requests_by_decision_total{decision=\"block\"} 1"));
+    assert!(prom_body.contains("neurawaf_threats_detected_total{category=\"sql_injection\"} 1"));
+    assert!(prom_body.contains("neurawaf_alerts_total{status=\"sent\"} 2"));
+}
+
+#[tokio::test]
+async fn native_rustls_https_termination_end_to_end() {
+    use neurawaf_proxy::{build_tls_acceptor, serve_tls};
+
+    let upstream = spawn_mock_upstream().await;
+
+    // Generate ephemeral self-signed certificate for 127.0.0.1
+    let cert_key =
+        rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string(), "localhost".to_string()])
+            .unwrap();
+    let cert_pem = cert_key.cert.pem();
+    let key_pem = cert_key.key_pair.serialize_pem();
+
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let cert_path = std::env::temp_dir().join(format!("neurawaf_cert_{id}.pem"));
+    let key_path = std::env::temp_dir().join(format!("neurawaf_key_{id}.pem"));
+    std::fs::write(&cert_path, &cert_pem).unwrap();
+    std::fs::write(&key_path, &key_pem).unwrap();
+
+    let mut cfg = WafConfig::default();
+    cfg.server.upstream_url = format!("http://{upstream}");
+    cfg.storage.path = ":memory:".to_string();
+    cfg.auth.enabled = false;
+    cfg.tls.enabled = true;
+    cfg.tls.cert_path = Some(cert_path.to_string_lossy().into_owned());
+    cfg.tls.key_path = Some(key_path.to_string_lossy().into_owned());
+
+    let acceptor = build_tls_acceptor(&cert_path, &key_path).unwrap();
+    let state = AppState::from_config(cfg).unwrap();
+    let router = build_router(state);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let https_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve_tls(listener, acceptor, router, std::future::pending()).await;
+    });
+
+    let root_cert = reqwest::Certificate::from_pem(cert_pem.as_bytes()).unwrap();
+    let tls_client = reqwest::Client::builder()
+        .add_root_certificate(root_cert)
+        .build()
+        .unwrap();
+
+    // 1. HTTPS health probe reports tls_enabled: true
+    let health: Value = tls_client
+        .get(format!("https://{https_addr}/__neurawaf/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["tls_enabled"], true);
+
+    // 2. Benign HTTPS request forwarded cleanly to upstream
+    let ok_resp = tls_client
+        .get(format!("https://{https_addr}/api/hello"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), reqwest::StatusCode::OK);
+    let ok_json: Value = ok_resp.json().await.unwrap();
+    assert_eq!(ok_json["message"], "hello from upstream");
+
+    // 3. Malicious HTTPS request blocked with 403
+    let blocked = tls_client
+        .get(format!("https://{https_addr}/files/../../etc/passwd"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let _ = std::fs::remove_file(&cert_path);
+    let _ = std::fs::remove_file(&key_path);
+}
