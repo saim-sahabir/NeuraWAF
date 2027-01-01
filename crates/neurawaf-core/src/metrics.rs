@@ -40,6 +40,16 @@ impl MetricsRegistry {
         self.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn record_ip_blocked(&self) {
+        self.total_requests.fetch_add(1, Ordering::Relaxed);
+        self.blocked_requests.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_ip_allowed(&self) {
+        self.total_requests.fetch_add(1, Ordering::Relaxed);
+        self.allowed_requests.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn record_verdict(&self, verdict: &Verdict) {
         self.total_requests.fetch_add(1, Ordering::Relaxed);
         self.total_inspection_latency_us

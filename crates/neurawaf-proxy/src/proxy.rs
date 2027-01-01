@@ -4,26 +4,35 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::{to_bytes, Body};
-use axum::extract::{ConnectInfo, Request, State};
+use axum::extract::{ConnectInfo, Query, Request, State};
 use axum::http::{HeaderName, HeaderValue, Response, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
-use neurawaf_core::config::WafConfig;
+use neurawaf_core::config::{PolicyConfig, WafConfig};
+use neurawaf_core::events::{EventLog, SecurityEvent};
 use neurawaf_core::metrics::MetricsRegistry;
 use neurawaf_core::models::{Decision, InspectionRequest};
 use neurawaf_engine::InspectionEngine;
+use serde::Deserialize;
 use serde_json::json;
 use tracing::{error, info, warn};
+use uuid::Uuid;
 
+use crate::access_control::{IpAccessControl, IpAccessDecision};
+use crate::panel;
 use crate::rate_limit::IpRateLimiter;
+
+const DEFAULT_EVENT_LOG_CAPACITY: usize = 250;
 
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<WafConfig>,
     pub engine: Arc<InspectionEngine>,
     pub rate_limiter: Arc<IpRateLimiter>,
+    pub access_control: Arc<IpAccessControl>,
     pub metrics: Arc<MetricsRegistry>,
+    pub events: Arc<EventLog>,
     pub http_client: reqwest::Client,
 }
 
@@ -43,7 +52,9 @@ impl AppState {
             config: Arc::new(config),
             engine: Arc::new(engine),
             rate_limiter: Arc::new(rate_limiter),
+            access_control: Arc::new(IpAccessControl::new()),
             metrics: Arc::new(MetricsRegistry::new()),
+            events: Arc::new(EventLog::new(DEFAULT_EVENT_LOG_CAPACITY)),
             http_client,
         })
     }
@@ -51,8 +62,31 @@ impl AppState {
 
 pub fn build_router(state: AppState) -> Router {
     Router::new()
+        // Embedded Web Control Panel
+        .route("/__neurawaf", get(panel::serve_index))
+        .route("/__neurawaf/", get(panel::serve_index))
+        .route("/__neurawaf/styles.css", get(panel::serve_styles))
+        .route("/__neurawaf/app.js", get(panel::serve_app_js))
+        // Control Plane Health & Metrics
         .route("/__neurawaf/health", get(health_handler))
         .route("/__neurawaf/metrics", get(metrics_handler))
+        // Control Plane Interactive Management APIs
+        .route("/__neurawaf/api/overview", get(overview_handler))
+        .route(
+            "/__neurawaf/api/events",
+            get(list_events_handler).delete(clear_events_handler),
+        )
+        .route(
+            "/__neurawaf/api/policy",
+            get(get_policy_handler).put(update_policy_handler),
+        )
+        .route(
+            "/__neurawaf/api/ip-lists",
+            get(get_ip_lists_handler)
+                .post(add_ip_list_handler)
+                .delete(remove_ip_list_handler),
+        )
+        .route("/__neurawaf/api/inspect", post(dry_run_inspect_handler))
         .fallback(proxy_handler)
         .with_state(state)
 }
@@ -68,35 +102,233 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
     }))
 }
 
+async fn overview_handler(State(state): State<AppState>) -> impl IntoResponse {
+    Json(json!({
+        "health": {
+            "status": "ok",
+            "service": "neurawaf",
+            "version": env!("CARGO_PKG_VERSION"),
+            "mode": state.engine.mode(),
+            "ai_analyzer": state.engine.analyzer_name(),
+            "upstream": state.config.server.upstream_url,
+        },
+        "metrics": state.metrics.snapshot(),
+        "events": state.events.list(100, None),
+        "policy": state.engine.policy(),
+        "rate_limit": state.config.rate_limit,
+        "ip_lists": state.access_control.snapshot(),
+    }))
+}
+
 async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
     Json(state.metrics.snapshot())
 }
 
+#[derive(Debug, Deserialize)]
+struct EventsQuery {
+    limit: Option<usize>,
+    decision: Option<Decision>,
+}
+
+async fn list_events_handler(
+    State(state): State<AppState>,
+    Query(query): Query<EventsQuery>,
+) -> impl IntoResponse {
+    let limit = query.limit.unwrap_or(50);
+    Json(state.events.list(limit, query.decision))
+}
+
+async fn clear_events_handler(State(state): State<AppState>) -> impl IntoResponse {
+    state.events.clear();
+    Json(json!({ "cleared": true }))
+}
+
+async fn get_policy_handler(State(state): State<AppState>) -> impl IntoResponse {
+    Json(json!({
+        "policy": state.engine.policy(),
+        "ai_analyzer": state.engine.analyzer_name(),
+        "rate_limit": state.config.rate_limit,
+    }))
+}
+
+async fn update_policy_handler(
+    State(state): State<AppState>,
+    Json(next_policy): Json<PolicyConfig>,
+) -> Response<Body> {
+    match state.engine.update_policy(next_policy) {
+        Ok(updated) => {
+            info!(
+                mode = ?updated.mode,
+                threshold = updated.block_threshold,
+                rule_weight = updated.rule_weight,
+                ai_weight = updated.ai_weight,
+                "Updated runtime WAF policy via control panel"
+            );
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "policy": updated,
+                    "ai_analyzer": state.engine.analyzer_name(),
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum IpListKind {
+    Blocklist,
+    Allowlist,
+}
+
+#[derive(Debug, Deserialize)]
+struct IpListMutation {
+    ip: IpAddr,
+    list: IpListKind,
+}
+
+async fn get_ip_lists_handler(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.access_control.snapshot())
+}
+
+async fn add_ip_list_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<IpListMutation>,
+) -> impl IntoResponse {
+    match payload.list {
+        IpListKind::Blocklist => state.access_control.add_blocked(payload.ip),
+        IpListKind::Allowlist => state.access_control.add_allowed(payload.ip),
+    }
+    Json(state.access_control.snapshot())
+}
+
+async fn remove_ip_list_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<IpListMutation>,
+) -> impl IntoResponse {
+    match payload.list {
+        IpListKind::Blocklist => {
+            state.access_control.remove_blocked(payload.ip);
+        }
+        IpListKind::Allowlist => {
+            state.access_control.remove_allowed(payload.ip);
+        }
+    }
+    Json(state.access_control.snapshot())
+}
+
+#[derive(Debug, Deserialize)]
+struct DryRunInspectPayload {
+    method: Option<String>,
+    path: String,
+    query: Option<String>,
+    user_agent: Option<String>,
+    body: Option<String>,
+}
+
+async fn dry_run_inspect_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<DryRunInspectPayload>,
+) -> impl IntoResponse {
+    let mut headers = HashMap::new();
+    if let Some(ua) = payload.user_agent {
+        if !ua.trim().is_empty() {
+            headers.insert("user-agent".to_string(), ua);
+        }
+    }
+
+    let req = InspectionRequest::new(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        payload.method.unwrap_or_else(|| "GET".to_string()),
+        payload.path,
+        payload.query,
+        headers,
+        payload.body.unwrap_or_default(),
+    );
+    let verdict = state.engine.inspect(&req).await;
+    Json(verdict)
+}
+
 async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response<Body> {
     let client_ip = extract_client_ip(&req);
+    let method_str = req.method().as_str().to_string();
+    let path_str = req.uri().path().to_string();
+    let query_opt = req.uri().query().map(ToString::to_string);
 
-    // 1. Sliding-window per-IP rate limiting
-    let rate_status = state.rate_limiter.check(client_ip);
-    if !rate_status.allowed {
-        state.metrics.record_rate_limited();
-        warn!(client_ip = %client_ip, retry_after = rate_status.retry_after_secs, "Rate limit exceeded");
+    // 1. Runtime IP access control (blocklist / allowlist)
+    let acl_decision = state.access_control.check(client_ip);
+    if acl_decision == IpAccessDecision::BlocklistDeny {
+        let req_id = Uuid::new_v4().to_string();
+        state.metrics.record_ip_blocked();
+        state.events.push(SecurityEvent::synthetic(
+            req_id.clone(),
+            client_ip,
+            method_str,
+            path_str,
+            query_opt,
+            Decision::Block,
+            "Client IP matched runtime blocklist",
+        ));
+        warn!(request_id = %req_id, client_ip = %client_ip, "Blocked request from blocklisted IP");
         let mut resp = (
-            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::FORBIDDEN,
             Json(json!({
-                "error": "rate_limit_exceeded",
-                "message": "Too many requests from this client IP",
-                "retry_after_secs": rate_status.retry_after_secs,
+                "error": "ip_blocklisted",
+                "request_id": req_id,
+                "message": "Client IP is explicitly blocked by NeuraWAF",
             })),
         )
             .into_response();
-        if let Ok(val) = HeaderValue::from_str(&rate_status.retry_after_secs.to_string()) {
-            resp.headers_mut()
-                .insert(axum::http::header::RETRY_AFTER, val);
-        }
+        attach_waf_headers(resp.headers_mut(), &req_id, "block");
         return resp;
     }
 
-    // 2. Extract inspectable HTTP metadata and bounded body
+    // 2. Sliding-window per-IP rate limiting (bypassed for allowlisted IPs)
+    if acl_decision != IpAccessDecision::AllowlistBypass {
+        let rate_status = state.rate_limiter.check(client_ip);
+        if !rate_status.allowed {
+            let req_id = Uuid::new_v4().to_string();
+            state.metrics.record_rate_limited();
+            state.events.push(SecurityEvent::synthetic(
+                req_id.clone(),
+                client_ip,
+                method_str,
+                path_str,
+                query_opt,
+                Decision::RateLimited,
+                format!(
+                    "Per-IP rate limit exceeded (retry after {}s)",
+                    rate_status.retry_after_secs
+                ),
+            ));
+            warn!(client_ip = %client_ip, retry_after = rate_status.retry_after_secs, "Rate limit exceeded");
+            let mut resp = (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({
+                    "error": "rate_limit_exceeded",
+                    "request_id": req_id,
+                    "message": "Too many requests from this client IP",
+                    "retry_after_secs": rate_status.retry_after_secs,
+                })),
+            )
+                .into_response();
+            if let Ok(val) = HeaderValue::from_str(&rate_status.retry_after_secs.to_string()) {
+                resp.headers_mut()
+                    .insert(axum::http::header::RETRY_AFTER, val);
+            }
+            attach_waf_headers(resp.headers_mut(), &req_id, "rate_limited");
+            return resp;
+        }
+    }
+
+    // 3. Extract inspectable HTTP metadata and bounded body
     let (parts, body) = req.into_parts();
     let max_body = state.config.server.max_body_bytes;
     let body_bytes = match to_bytes(body, max_body).await {
@@ -114,85 +346,104 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response<
         }
     };
 
-    let headers_map: HashMap<String, String> = parts
-        .headers
-        .iter()
-        .filter_map(|(k, v)| {
-            v.to_str()
-                .ok()
-                .map(|val| (k.as_str().to_ascii_lowercase(), val.to_string()))
-        })
-        .collect();
+    let (request_id, decision_label) = if acl_decision == IpAccessDecision::AllowlistBypass {
+        let req_id = Uuid::new_v4().to_string();
+        state.metrics.record_ip_allowed();
+        state.events.push(SecurityEvent::synthetic(
+            req_id.clone(),
+            client_ip,
+            parts.method.as_str().to_string(),
+            parts.uri.path().to_string(),
+            parts.uri.query().map(ToString::to_string),
+            Decision::Allow,
+            "Bypassed inspection via IP allowlist",
+        ));
+        (req_id, "allow")
+    } else {
+        let headers_map: HashMap<String, String> = parts
+            .headers
+            .iter()
+            .filter_map(|(k, v)| {
+                v.to_str()
+                    .ok()
+                    .map(|val| (k.as_str().to_ascii_lowercase(), val.to_string()))
+            })
+            .collect();
 
-    let body_str = String::from_utf8_lossy(&body_bytes).into_owned();
-    let inspection_req = InspectionRequest::new(
-        client_ip,
-        parts.method.as_str(),
-        parts.uri.path(),
-        parts.uri.query().map(ToString::to_string),
-        headers_map,
-        body_str,
-    );
+        let body_str = String::from_utf8_lossy(&body_bytes).into_owned();
+        let inspection_req = InspectionRequest::new(
+            client_ip,
+            parts.method.as_str(),
+            parts.uri.path(),
+            parts.uri.query().map(ToString::to_string),
+            headers_map,
+            body_str,
+        );
 
-    // 3. Hybrid rule + AI threat inspection
-    let verdict = state.engine.inspect(&inspection_req).await;
-    state.metrics.record_verdict(&verdict);
+        // 4. Hybrid rule + AI threat inspection
+        let verdict = state.engine.inspect(&inspection_req).await;
+        state.metrics.record_verdict(&verdict);
+        state
+            .events
+            .push(SecurityEvent::from_verdict(&inspection_req, &verdict));
 
-    match verdict.decision {
-        Decision::Block => {
-            warn!(
-                request_id = %verdict.request_id,
-                client_ip = %client_ip,
-                method = %parts.method,
-                path = %parts.uri.path(),
-                combined_score = verdict.combined_score,
-                rule_score = verdict.rule_score,
-                ai_score = verdict.ai_score,
-                findings = verdict.findings.len(),
-                "Blocked malicious request"
-            );
+        match verdict.decision {
+            Decision::Block => {
+                warn!(
+                    request_id = %verdict.request_id,
+                    client_ip = %client_ip,
+                    method = %parts.method,
+                    path = %parts.uri.path(),
+                    combined_score = verdict.combined_score,
+                    rule_score = verdict.rule_score,
+                    ai_score = verdict.ai_score,
+                    findings = verdict.findings.len(),
+                    "Blocked malicious request"
+                );
 
-            let mut resp = (
-                StatusCode::FORBIDDEN,
-                Json(json!({
-                    "error": "blocked_by_neurawaf",
-                    "request_id": verdict.request_id,
-                    "score": verdict.combined_score,
-                    "rule_score": verdict.rule_score,
-                    "ai_score": verdict.ai_score,
-                    "findings": verdict.findings,
-                    "ai_reasoning": verdict.ai_assessment.reasoning,
-                })),
-            )
-                .into_response();
-            attach_waf_headers(resp.headers_mut(), &verdict.request_id, "block");
-            return resp;
+                let mut resp = (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "error": "blocked_by_neurawaf",
+                        "request_id": verdict.request_id,
+                        "score": verdict.combined_score,
+                        "rule_score": verdict.rule_score,
+                        "ai_score": verdict.ai_score,
+                        "findings": verdict.findings,
+                        "ai_reasoning": verdict.ai_assessment.reasoning,
+                    })),
+                )
+                    .into_response();
+                attach_waf_headers(resp.headers_mut(), &verdict.request_id, "block");
+                return resp;
+            }
+            Decision::MonitorFlag => {
+                warn!(
+                    request_id = %verdict.request_id,
+                    client_ip = %client_ip,
+                    method = %parts.method,
+                    path = %parts.uri.path(),
+                    combined_score = verdict.combined_score,
+                    "Monitor mode flagged suspicious request (allowed through)"
+                );
+                (verdict.request_id, "monitor_flag")
+            }
+            Decision::Allow | Decision::RateLimited => {
+                info!(
+                    request_id = %verdict.request_id,
+                    client_ip = %client_ip,
+                    method = %parts.method,
+                    path = %parts.uri.path(),
+                    combined_score = verdict.combined_score,
+                    latency_us = verdict.latency_us,
+                    "Allowed request"
+                );
+                (verdict.request_id, "allow")
+            }
         }
-        Decision::MonitorFlag => {
-            warn!(
-                request_id = %verdict.request_id,
-                client_ip = %client_ip,
-                method = %parts.method,
-                path = %parts.uri.path(),
-                combined_score = verdict.combined_score,
-                "Monitor mode flagged suspicious request (allowed through)"
-            );
-        }
-        Decision::Allow => {
-            info!(
-                request_id = %verdict.request_id,
-                client_ip = %client_ip,
-                method = %parts.method,
-                path = %parts.uri.path(),
-                combined_score = verdict.combined_score,
-                latency_us = verdict.latency_us,
-                "Allowed request"
-            );
-        }
-        Decision::RateLimited => {}
-    }
+    };
 
-    // 4. Forward approved request to upstream origin
+    // 5. Forward approved request to upstream origin
     let upstream_base = state.config.server.upstream_url.trim_end_matches('/');
     let path_and_query = parts
         .uri
@@ -211,7 +462,7 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response<
         }
     }
     outbound = outbound
-        .header("x-neurawaf-request-id", &verdict.request_id)
+        .header("x-neurawaf-request-id", &request_id)
         .header("x-forwarded-for", client_ip.to_string())
         .body(body_bytes);
 
@@ -220,7 +471,7 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response<
         Err(err) => {
             state.metrics.record_upstream_error();
             error!(
-                request_id = %verdict.request_id,
+                request_id = %request_id,
                 target_url = %target_url,
                 error = %err,
                 "Failed to forward request to upstream"
@@ -229,11 +480,11 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response<
                 StatusCode::BAD_GATEWAY,
                 Json(json!({
                     "error": "upstream_unreachable",
-                    "request_id": verdict.request_id,
+                    "request_id": request_id,
                 })),
             )
                 .into_response();
-            attach_waf_headers(resp.headers_mut(), &verdict.request_id, "upstream_error");
+            attach_waf_headers(resp.headers_mut(), &request_id, "upstream_error");
             return resp;
         }
     };
@@ -245,12 +496,12 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response<
         Ok(b) => b,
         Err(err) => {
             state.metrics.record_upstream_error();
-            error!(request_id = %verdict.request_id, error = %err, "Failed reading upstream body");
+            error!(request_id = %request_id, error = %err, "Failed reading upstream body");
             return (
                 StatusCode::BAD_GATEWAY,
                 Json(json!({
                     "error": "upstream_body_error",
-                    "request_id": verdict.request_id,
+                    "request_id": request_id,
                 })),
             )
                 .into_response();
@@ -273,12 +524,7 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response<
         }
     }
 
-    let decision_label = match verdict.decision {
-        Decision::MonitorFlag => "monitor_flag",
-        _ => "allow",
-    };
-    attach_waf_headers(response.headers_mut(), &verdict.request_id, decision_label);
-
+    attach_waf_headers(response.headers_mut(), &request_id, decision_label);
     response
 }
 

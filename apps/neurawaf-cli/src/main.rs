@@ -80,6 +80,7 @@ async fn main() -> anyhow::Result<()> {
 
     info!(
         listen = %listen_addr,
+        panel_url = %format!("http://{listen_addr}/__neurawaf/"),
         upstream = %config.server.upstream_url,
         mode = ?config.policy.mode,
         ai_provider = ?config.ai.provider,

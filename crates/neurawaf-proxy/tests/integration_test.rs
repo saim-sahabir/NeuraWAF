@@ -111,7 +111,7 @@ async fn forwards_benign_requests_and_blocks_attacks() {
         .unwrap();
     assert_eq!(pt_resp.status(), reqwest::StatusCode::FORBIDDEN);
 
-    // 6. Metrics reflect exact counts
+    // 6. Metrics & live events reflect exact counts
     let metrics: Value = client
         .get(format!("http://{waf_addr}/__neurawaf/metrics"))
         .send()
@@ -123,6 +123,18 @@ async fn forwards_benign_requests_and_blocks_attacks() {
     assert_eq!(metrics["total_requests"], 4);
     assert_eq!(metrics["allowed_requests"], 1);
     assert_eq!(metrics["blocked_requests"], 3);
+
+    let blocked_events: Value = client
+        .get(format!(
+            "http://{waf_addr}/__neurawaf/api/events?decision=block"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(blocked_events.as_array().unwrap().len(), 3);
 }
 
 #[tokio::test]
@@ -188,4 +200,138 @@ async fn enforces_rate_limiting() {
         .unwrap();
     assert_eq!(limited.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
     assert!(limited.headers().contains_key("retry-after"));
+}
+
+#[tokio::test]
+async fn control_panel_assets_policy_updates_ip_lists_and_playground() {
+    let upstream = spawn_mock_upstream().await;
+    let mut cfg = WafConfig::default();
+    cfg.server.upstream_url = format!("http://{upstream}");
+    let waf_addr = spawn_waf(cfg).await;
+
+    let client = reqwest::Client::new();
+
+    // 1. Embedded Web Control Panel assets served cleanly
+    let html_resp = client
+        .get(format!("http://{waf_addr}/__neurawaf/"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(html_resp.status(), reqwest::StatusCode::OK);
+    assert!(html_resp
+        .headers()
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("text/html"));
+    let html = html_resp.text().await.unwrap();
+    assert!(html.contains("NeuraWAF"));
+
+    let css_resp = client
+        .get(format!("http://{waf_addr}/__neurawaf/styles.css"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(css_resp.status(), reqwest::StatusCode::OK);
+
+    let js_resp = client
+        .get(format!("http://{waf_addr}/__neurawaf/app.js"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(js_resp.status(), reqwest::StatusCode::OK);
+
+    let overview: Value = client
+        .get(format!("http://{waf_addr}/__neurawaf/api/overview"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(overview["health"]["status"], "ok");
+    assert!(overview["metrics"].is_object());
+    assert!(overview["policy"].is_object());
+    assert!(overview["ip_lists"].is_object());
+
+    // 2. Dry-run Threat Playground inspects SQLi without affecting traffic counters
+    let verdict: Value = client
+        .post(format!("http://{waf_addr}/__neurawaf/api/inspect"))
+        .json(&json!({
+            "method": "GET",
+            "path": "/search",
+            "query": "q=' UNION SELECT password FROM information_schema.tables -- "
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(verdict["decision"], "block");
+    assert!(verdict["combined_score"].as_f64().unwrap() >= 0.85);
+
+    // 3. Live policy update toggles mode from block -> monitor at runtime
+    let update_resp = client
+        .put(format!("http://{waf_addr}/__neurawaf/api/policy"))
+        .json(&json!({
+            "mode": "monitor",
+            "block_threshold": 0.65,
+            "rule_weight": 0.65,
+            "ai_weight": 0.35
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(update_resp.status(), reqwest::StatusCode::OK);
+
+    let probe_after_monitor = client
+        .get(format!(
+            "http://{waf_addr}/api/hello?q=%3Cscript%3Ealert(1)%3C/script%3E"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(probe_after_monitor.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        probe_after_monitor
+            .headers()
+            .get("x-neurawaf-decision")
+            .unwrap(),
+        "monitor_flag"
+    );
+
+    // 4. Runtime IP blocklist blocks and unblocks an IP immediately
+    let block_ip_resp = client
+        .post(format!("http://{waf_addr}/__neurawaf/api/ip-lists"))
+        .json(&json!({ "ip": "203.0.113.9", "list": "blocklist" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(block_ip_resp.status(), reqwest::StatusCode::OK);
+
+    let denied = client
+        .get(format!("http://{waf_addr}/api/hello"))
+        .header("x-forwarded-for", "203.0.113.9")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let unblock_resp = client
+        .delete(format!("http://{waf_addr}/__neurawaf/api/ip-lists"))
+        .json(&json!({ "ip": "203.0.113.9", "list": "blocklist" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unblock_resp.status(), reqwest::StatusCode::OK);
+
+    let allowed_again = client
+        .get(format!("http://{waf_addr}/api/hello"))
+        .header("x-forwarded-for", "203.0.113.9")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(allowed_again.status(), reqwest::StatusCode::OK);
 }

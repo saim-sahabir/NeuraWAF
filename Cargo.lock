@@ -839,9 +839,11 @@ dependencies = [
  "neurawaf-core",
  "neurawaf-engine",
  "reqwest",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

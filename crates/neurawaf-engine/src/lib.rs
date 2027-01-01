@@ -1,15 +1,15 @@
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use neurawaf_ai::{build_analyzer, AiAnalyzer};
-use neurawaf_core::config::{AiConfig, PolicyConfig, WafMode};
+use neurawaf_core::config::{AiConfig, ConfigError, PolicyConfig, WafMode};
 use neurawaf_core::models::{Decision, InspectionRequest, Verdict};
 use neurawaf_rules::RuleEngine;
 
 pub struct InspectionEngine {
     rules: RuleEngine,
     ai: Arc<dyn AiAnalyzer>,
-    policy: PolicyConfig,
+    policy: RwLock<PolicyConfig>,
 }
 
 impl InspectionEngine {
@@ -22,7 +22,7 @@ impl InspectionEngine {
         Self {
             rules: RuleEngine::new(),
             ai,
-            policy,
+            policy: RwLock::new(policy),
         }
     }
 
@@ -30,20 +30,47 @@ impl InspectionEngine {
         self.ai.name()
     }
 
+    pub fn policy(&self) -> PolicyConfig {
+        self.policy.read().map(|p| p.clone()).unwrap_or_default()
+    }
+
     pub fn mode(&self) -> WafMode {
-        self.policy.mode
+        self.policy().mode
+    }
+
+    pub fn update_policy(&self, next: PolicyConfig) -> Result<PolicyConfig, ConfigError> {
+        if !(0.0..=1.0).contains(&next.block_threshold) {
+            return Err(ConfigError::Validation(
+                "block_threshold must be between 0.0 and 1.0".to_string(),
+            ));
+        }
+        if next.rule_weight < 0.0 || next.ai_weight < 0.0 {
+            return Err(ConfigError::Validation(
+                "rule_weight and ai_weight must be non-negative".to_string(),
+            ));
+        }
+        if next.rule_weight == 0.0 && next.ai_weight == 0.0 {
+            return Err(ConfigError::Validation(
+                "at least one of rule_weight or ai_weight must be positive".to_string(),
+            ));
+        }
+
+        if let Ok(mut guard) = self.policy.write() {
+            *guard = next.clone();
+        }
+        Ok(next)
     }
 
     pub async fn inspect(&self, req: &InspectionRequest) -> Verdict {
         let started = Instant::now();
+        let policy = self.policy();
 
         let (rule_score, findings) = self.rules.evaluate(req);
         let ai_assessment = self.ai.analyze(req).await;
         let ai_score = ai_assessment.score.clamp(0.0, 1.0);
 
-        let weight_sum = (self.policy.rule_weight + self.policy.ai_weight).max(f32::EPSILON);
-        let weighted =
-            (rule_score * self.policy.rule_weight + ai_score * self.policy.ai_weight) / weight_sum;
+        let weight_sum = (policy.rule_weight + policy.ai_weight).max(f32::EPSILON);
+        let weighted = (rule_score * policy.rule_weight + ai_score * policy.ai_weight) / weight_sum;
 
         // Hybrid fusion: allow either high-confidence signature hits or strong AI anomaly
         // scores to trigger enforcement independently while combining borderline signals.
@@ -52,8 +79,8 @@ impl InspectionEngine {
             .max(ai_score * 0.90)
             .clamp(0.0, 1.0);
 
-        let decision = if combined_score >= self.policy.block_threshold {
-            match self.policy.mode {
+        let decision = if combined_score >= policy.block_threshold {
+            match policy.mode {
                 WafMode::Block => Decision::Block,
                 WafMode::Monitor => Decision::MonitorFlag,
             }
