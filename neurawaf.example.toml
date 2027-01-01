@@ -52,3 +52,11 @@ api_token_env = "NEURAWAF_API_TOKEN"
 session_ttl_secs = 28800
 # Set Secure flag on session cookies when running behind HTTPS/TLS
 secure_cookie = false
+
+[storage]
+# Enable SQLite persistence so policies, IP lists, custom rules, and events survive restarts
+enabled = true
+# Path to SQLite database file (or ":memory:" for ephemeral storage)
+path = "neurawaf.db"
+# Maximum historical security events retained in SQLite
+max_events = 10000

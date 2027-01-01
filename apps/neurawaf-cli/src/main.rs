@@ -49,6 +49,14 @@ struct Cli {
     #[arg(long, env = "NEURAWAF_DISABLE_AUTH", default_value_t = false)]
     disable_auth: bool,
 
+    /// Override SQLite database path (e.g. /var/lib/neurawaf/neurawaf.db or :memory:)
+    #[arg(long, env = "NEURAWAF_DB_PATH")]
+    db_path: Option<String>,
+
+    /// Disable SQLite persistence (run purely in memory)
+    #[arg(long, env = "NEURAWAF_NO_STORAGE", default_value_t = false)]
+    no_storage: bool,
+
     /// Output structured JSON logs
     #[arg(long, env = "NEURAWAF_JSON_LOGS", default_value_t = false)]
     json_logs: bool,
@@ -89,6 +97,12 @@ async fn main() -> anyhow::Result<()> {
     }
     if cli.disable_auth {
         config.auth.enabled = false;
+    }
+    if let Some(db_path) = cli.db_path {
+        config.storage.path = db_path;
+    }
+    if cli.no_storage {
+        config.storage.enabled = false;
     }
 
     config.validate()?;

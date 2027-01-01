@@ -52,6 +52,7 @@ fn config_with_auth_disabled(upstream: SocketAddr) -> WafConfig {
     let mut cfg = WafConfig::default();
     cfg.server.upstream_url = format!("http://{upstream}");
     cfg.auth.enabled = false;
+    cfg.storage.path = ":memory:".to_string();
     cfg
 }
 
@@ -212,6 +213,7 @@ async fn control_panel_auth_and_management_apis() {
     let upstream = spawn_mock_upstream().await;
     let mut cfg = WafConfig::default();
     cfg.server.upstream_url = format!("http://{upstream}");
+    cfg.storage.path = ":memory:".to_string();
     cfg.auth = AuthConfig {
         enabled: true,
         username: "admin".to_string(),
@@ -417,4 +419,225 @@ async fn control_panel_auth_and_management_apis() {
         .await
         .unwrap();
     assert_eq!(after_logout.status(), reqwest::StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn custom_rules_and_sqlite_restart_persistence() {
+    let upstream = spawn_mock_upstream().await;
+    let db_path = std::env::temp_dir().join(format!(
+        "neurawaf_restart_test_{}.db",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let db_path_str = db_path.to_string_lossy().into_owned();
+
+    let make_cfg = || {
+        let mut cfg = WafConfig::default();
+        cfg.server.upstream_url = format!("http://{upstream}");
+        cfg.auth = AuthConfig {
+            enabled: true,
+            username: "admin".to_string(),
+            password: Some("persist-pass".to_string()),
+            api_token: Some("persist-token".to_string()),
+            ..AuthConfig::default()
+        };
+        cfg.storage.enabled = true;
+        cfg.storage.path = db_path_str.clone();
+        cfg
+    };
+
+    let client = reqwest::Client::new();
+
+    // --- Instance #1: configure policy, IP blocklist, custom rules, and send traffic ---
+    let waf_1 = spawn_waf(make_cfg()).await;
+
+    // Invalid regex rejected with 400
+    let bad_rule = client
+        .post(format!("http://{waf_1}/__neurawaf/api/rules"))
+        .bearer_auth("persist-token")
+        .json(&json!({
+            "name": "Invalid Regex",
+            "target": "path",
+            "action": "block",
+            "pattern": "[broken("
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_rule.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Custom Block rule on /secret-admin
+    let created_block: Value = client
+        .post(format!("http://{waf_1}/__neurawaf/api/rules"))
+        .bearer_auth("persist-token")
+        .json(&json!({
+            "name": "Block secret admin",
+            "description": "Deny legacy admin path",
+            "target": "path",
+            "action": "block",
+            "pattern": "^/secret-admin",
+            "severity": 0.95
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let block_rule_id = created_block["id"].as_str().unwrap().to_string();
+
+    // Custom Allow exception rule on /trusted-webhook
+    let allow_resp = client
+        .post(format!("http://{waf_1}/__neurawaf/api/rules"))
+        .bearer_auth("persist-token")
+        .json(&json!({
+            "name": "Trusted webhook bypass",
+            "target": "path",
+            "action": "allow",
+            "pattern": "^/trusted-webhook$",
+            "severity": 0.1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(allow_resp.status(), reqwest::StatusCode::CREATED);
+
+    // Update policy & IP blocklist
+    assert_eq!(
+        client
+            .put(format!("http://{waf_1}/__neurawaf/api/policy"))
+            .bearer_auth("persist-token")
+            .json(&json!({
+                "mode": "block",
+                "block_threshold": 0.77,
+                "rule_weight": 0.60,
+                "ai_weight": 0.40
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::OK
+    );
+
+    assert_eq!(
+        client
+            .post(format!("http://{waf_1}/__neurawaf/api/ip-lists"))
+            .bearer_auth("persist-token")
+            .json(&json!({ "ip": "198.51.100.77", "list": "blocklist" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::OK
+    );
+
+    // Verify immediate enforcement on Instance #1 and record events into SQLite
+    assert_eq!(
+        client
+            .get(format!("http://{waf_1}/secret-admin/panel"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .get(format!(
+                "http://{waf_1}/trusted-webhook?q=%3Cscript%3Ealert(1)%3C/script%3E"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::OK
+    );
+
+    // --- Instance #2 (simulated restart with same SQLite DB file) ---
+    let waf_2 = spawn_waf(make_cfg()).await;
+
+    let overview_2: Value = client
+        .get(format!("http://{waf_2}/__neurawaf/api/overview"))
+        .bearer_auth("persist-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Policy, IP blocklist, custom rules, and historical events all survived restart!
+    assert!((overview_2["policy"]["block_threshold"].as_f64().unwrap() - 0.77).abs() < 0.01);
+    assert_eq!(overview_2["ip_lists"]["blocklist"][0], "198.51.100.77");
+    assert_eq!(overview_2["custom_rules"].as_array().unwrap().len(), 2);
+    assert!(overview_2["events"].as_array().unwrap().len() >= 2);
+
+    // Blocklisted IP & custom rules are actively enforced on Instance #2
+    assert_eq!(
+        client
+            .get(format!("http://{waf_2}/api/hello"))
+            .header("x-forwarded-for", "198.51.100.77")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .get(format!("http://{waf_2}/secret-admin/panel"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .get(format!(
+                "http://{waf_2}/trusted-webhook?q=%3Cscript%3Ealert(1)%3C/script%3E"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::OK
+    );
+
+    // Live toggle custom rule off -> /secret-admin now allowed
+    let toggle_resp = client
+        .patch(format!(
+            "http://{waf_2}/__neurawaf/api/rules/{block_rule_id}"
+        ))
+        .bearer_auth("persist-token")
+        .json(&json!({ "enabled": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(toggle_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        client
+            .get(format!("http://{waf_2}/secret-admin/panel"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::OK
+    );
+
+    // Delete custom rule
+    let del_resp = client
+        .delete(format!(
+            "http://{waf_2}/__neurawaf/api/rules/{block_rule_id}"
+        ))
+        .bearer_auth("persist-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), reqwest::StatusCode::OK);
+
+    // Cleanup temp SQLite files
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(format!("{db_path_str}-wal"));
+    let _ = std::fs::remove_file(format!("{db_path_str}-shm"));
 }

@@ -13,9 +13,10 @@ NeuraWAF/
 ├── Dockerfile                        # Multi-stage production container build
 ├── crates/
 │   ├── neurawaf-core/                # Domain models, TOML config schema, atomic metrics, event ring buffer
-│   ├── neurawaf-rules/               # OWASP regex rule engine & multi-pass payload decoder
+│   ├── neurawaf-rules/               # OWASP regex rule engine, hot-reload custom rules & multi-pass decoder
 │   ├── neurawaf-ai/                  # Pluggable AiAnalyzer trait (local ML + OpenAI-compatible LLM)
 │   ├── neurawaf-engine/              # Hybrid InspectionEngine fusing rule & AI scores with live policy updates
+│   ├── neurawaf-storage/             # WAL-mode SQLite persistence (policy, IP lists, custom rules, event history)
 │   └── neurawaf-proxy/               # Axum reverse proxy, IP rate limiter, IP ACL, AuthManager, Control Plane API & UI
 └── apps/
     ├── neurawaf-cli/                 # Main `neurawaf` binary (CLI flags, env overrides, graceful shutdown)
@@ -32,9 +33,10 @@ Client Request
 │             neurawaf-proxy              │
 │  1. Runtime IP Blocklist / Allowlist    │
 │  2. Per-IP Sliding-Window Rate Limiter  │
-│  3. neurawaf-rules  (OWASP + Decoding)  │
+│  3. neurawaf-rules  (Custom + OWASP)    │
 │  4. neurawaf-ai     (Local ML / LLM)    │
 │  5. neurawaf-engine (Policy Fusion)     │
+│  6. neurawaf-storage (SQLite Telemetry) │
 └──────────────┬──────────────────────────┘
        Allow / │ \ Block (403) / Rate Limit (429)
                ▼
@@ -45,14 +47,16 @@ Client Request
 
 - **Async Rust Reverse Proxy (`axum` + `tokio` + `reqwest`)**: High-concurrency forwarding with bounded body inspection and graceful shutdown.
 - **Hybrid Detection Engine**:
-  - **Deterministic Rule Engine (`neurawaf-rules`)**: Multi-pass percent-decoding normalization + compiled regex signatures covering SQLi, XSS, Path Traversal, Command Injection, SSRF, and vulnerability scanners.
+  - **Deterministic & Custom Rule Engine (`neurawaf-rules`)**: Multi-pass percent-decoding normalization + built-in OWASP signatures (SQLi, XSS, Path Traversal, Command Injection, SSRF, scanners) + **hot-reloaded Custom WAF Rules** (`Block`, `Score`, and `Allow` exception actions with size-capped regex validation).
   - **Pluggable AI Analyzer (`neurawaf-ai`)**:
     - `local_statistical` (default): Zero-dependency, sub-millisecond statistical/lexical anomaly scorer (Shannon entropy, metacharacter density, encoding obfuscation ratios, lexical exploit signals).
     - `openai_compatible`: Hybrid two-stage inspector that escalates borderline/suspicious traffic to any OpenAI-compatible Chat Completions endpoint (OpenAI, Ollama, vLLM, LiteLLM) with timeout protection and automatic fallback.
+- **SQLite Persistence (`neurawaf-storage`)**: Embedded WAL-mode SQLite (`rusqlite` bundled, zero external DB server) persists runtime policies, IP blocklist/allowlist entries, custom rules, and security events across restarts (`--db-path` or `--no-storage`).
 - **Embedded Web Control Panel (`apps/neurawaf-panel`)**: Served directly at `/__neurawaf/` with zero external runtime dependencies:
   - **Sign-In & Session Management**: Built-in administrator login screen backed by `HttpOnly; SameSite=Strict` session cookies, brute-force rate limiting, and one-click sign-out.
   - **Overview**: Live KPIs, threat category breakdown bars, active protection profile, and recent traffic table with slide-over event inspection drawer.
-  - **Live Events**: Filterable & searchable request telemetry log with matched OWASP rules, AI signals, and one-click client IP blocking.
+  - **Live Events**: Filterable & searchable request telemetry log with matched OWASP/custom rules, AI signals, and one-click client IP blocking.
+  - **Custom Rules**: Create, toggle, and delete hot-reloaded regex rules (`Block`, `Score`, `Allow` exception) persisted immediately to SQLite.
   - **Policy & Access**: Live runtime tuning of enforcement mode (`block` / `monitor`), block threshold, rule/AI fusion weights, and IP blocklist/allowlist management with zero restarts.
   - **Threat Playground**: Interactive dry-run request workbench with built-in OWASP/obfuscation presets to test the live engine safely.
 - **Control Plane Authentication (Secure by Default)**:
@@ -66,13 +70,15 @@ Client Request
 | Endpoint | Method(s) | Auth | Description |
 | --- | --- | --- | --- |
 | `/__neurawaf/` | `GET` | Public shell | Embedded Web Control Panel UI (renders Sign-In when unauthenticated) |
-| `/__neurawaf/health` | `GET` | Public | Liveness probe (`status`, `version`, `auth_enabled`) |
+| `/__neurawaf/health` | `GET` | Public | Liveness probe (`status`, `version`, `auth_enabled`, `storage_enabled`) |
 | `/__neurawaf/api/auth/status` | `GET` | Public | Check auth enforcement and current session state |
 | `/__neurawaf/api/auth/login` | `POST` | Public (rate limited) | Authenticate with username/password and set `HttpOnly` session cookie |
 | `/__neurawaf/api/auth/logout` | `POST` | Public | Revoke active session token and clear cookie |
 | `/__neurawaf/metrics` | `GET` | Protected | Real-time counters, average latency, and category breakdown |
 | `/__neurawaf/api/overview` | `GET` | Protected | Consolidated snapshot for the Web Control Panel |
 | `/__neurawaf/api/events` | `GET`, `DELETE` | Protected | Query or clear recent security events (`?limit=50&decision=block`) |
+| `/__neurawaf/api/rules` | `GET`, `POST` | Protected | List built-in/custom rules or create a new custom regex rule |
+| `/__neurawaf/api/rules/{id}` | `PATCH`, `DELETE` | Protected | Toggle enabled state or delete a custom rule live |
 | `/__neurawaf/api/policy` | `GET`, `PUT` | Protected | Inspect or update enforcement mode, threshold, and weights live |
 | `/__neurawaf/api/ip-lists` | `GET`, `POST`, `DELETE` | Protected | Manage runtime IP blocklist and allowlist |
 | `/__neurawaf/api/inspect` | `POST` | Protected | Dry-run payload inspection through the live hybrid engine |

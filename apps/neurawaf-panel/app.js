@@ -10,6 +10,10 @@
       title: "Live Events",
       subtitle: "Inspect recent requests, matched OWASP rules, and AI anomaly scores",
     },
+    rules: {
+      title: "Custom Rules",
+      subtitle: "Create, toggle, and delete hot-reloaded regex rules persisted in SQLite",
+    },
     policy: {
       title: "Policy & Access",
       subtitle: "Tune live enforcement thresholds and manage IP blocklists/allowlists",
@@ -84,6 +88,8 @@
       ai_weight: 0.35,
     },
     ipLists: { blocklist: [], allowlist: [] },
+    customRules: [],
+    builtinRuleCount: 8,
     activeDrawerEvent: null,
     refreshTimer: null,
     policyDirty: false,
@@ -119,6 +125,7 @@
     scanner_probe: "Scanner Probe",
     statistical_anomaly: "Statistical Anomaly",
     ai_semantic: "AI Semantic",
+    custom_rule: "Custom Rule",
   };
 
   function formatCategory(cat) {
@@ -576,6 +583,96 @@
     }
   }
 
+  function renderCustomRules(rules, builtinCount) {
+    state.customRules = Array.isArray(rules) ? rules : [];
+    state.builtinRuleCount = Number(builtinCount || 8);
+
+    const enabledCount = state.customRules.filter((r) => r.enabled).length;
+    $("nav-rules-count").textContent = String(state.customRules.length);
+    $("rules-summary-meta").textContent = `${enabledCount}/${state.customRules.length} active custom · ${state.builtinRuleCount} built-in`;
+
+    const container = $("rules-list");
+    container.replaceChildren();
+
+    if (state.customRules.length === 0) {
+      container.appendChild(
+        el("p", "empty-state", "No custom rules yet. Built-in OWASP rules are active.")
+      );
+      return;
+    }
+
+    state.customRules.forEach((rule) => {
+      const card = el("div", rule.enabled ? "rule-card" : "rule-card is-disabled");
+
+      const head = el("div", "rule-card-head");
+      const titleGroup = el("div", "rule-title-group");
+      titleGroup.appendChild(el("span", "rule-name", rule.name));
+      titleGroup.appendChild(el("span", "mono rule-id", rule.id));
+      head.appendChild(titleGroup);
+
+      const actionBadgeClass =
+        rule.action === "block"
+          ? "badge badge-block"
+          : rule.action === "allow"
+            ? "badge badge-allow"
+            : "badge badge-monitor";
+      head.appendChild(el("span", actionBadgeClass, rule.action));
+      card.appendChild(head);
+
+      card.appendChild(el("div", "mono rule-pattern", rule.pattern));
+
+      if (rule.description) {
+        card.appendChild(el("p", "finding-desc", rule.description));
+      }
+
+      const foot = el("div", "rule-card-foot");
+      const tags = el("div", "rule-meta-tags");
+      tags.appendChild(el("span", "signal-tag", `target=${rule.target}`));
+      tags.appendChild(el("span", "signal-tag", `severity=${Number(rule.severity).toFixed(2)}`));
+      foot.appendChild(tags);
+
+      const actions = el("div", "rule-actions");
+      const toggleBtn = el(
+        "button",
+        "btn btn-secondary btn-xs",
+        rule.enabled ? "Disable" : "Enable"
+      );
+      toggleBtn.type = "button";
+      toggleBtn.addEventListener("click", async () => {
+        try {
+          await apiFetch(`/__neurawaf/api/rules/${encodeURIComponent(rule.id)}`, {
+            method: "PATCH",
+            body: JSON.stringify({ enabled: !rule.enabled }),
+          });
+          showToast(`${rule.enabled ? "Disabled" : "Enabled"} rule ${rule.id}`);
+          refreshAll(false);
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+      actions.appendChild(toggleBtn);
+
+      const delBtn = el("button", "ip-remove-btn", "Delete");
+      delBtn.type = "button";
+      delBtn.addEventListener("click", async () => {
+        try {
+          await apiFetch(`/__neurawaf/api/rules/${encodeURIComponent(rule.id)}`, {
+            method: "DELETE",
+          });
+          showToast(`Deleted rule ${rule.id}`);
+          refreshAll(false);
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+      actions.appendChild(delBtn);
+
+      foot.appendChild(actions);
+      card.appendChild(foot);
+      container.appendChild(card);
+    });
+  }
+
   async function refreshAll(forcePolicySync = false) {
     try {
       const snapshot = await apiFetch("/__neurawaf/api/overview");
@@ -586,16 +683,23 @@
         rate_limit: snapshot.rate_limit,
       };
       const ipLists = snapshot.ip_lists || { blocklist: [], allowlist: [] };
+      const storage = snapshot.storage || { enabled: false };
+
+      $("sidebar-storage").textContent = storage.enabled
+        ? `SQLite (${storage.path || "neurawaf.db"})`
+        : "In-Memory";
 
       state.events = Array.isArray(snapshot.events) ? snapshot.events : [];
       renderHealthAndProfile(health, policyPayload, ipLists);
       renderMetrics(metrics);
       renderEvents();
       renderIpLists(ipLists);
+      renderCustomRules(snapshot.custom_rules, snapshot.builtin_rule_count);
       if (forcePolicySync || !state.policyDirty) {
         syncPolicyForm(policyPayload.policy);
       }
     } catch (err) {
+      if (err && err.status === 401) return;
       $("status-dot").className = "status-dot is-err";
       $("status-mode-label").textContent = "Disconnected";
       console.error("Failed refreshing control plane:", err);
@@ -758,6 +862,36 @@
         showToast(err.message, true);
       }
     });
+    // Custom WAF Rules form
+    $("rule-severity").addEventListener("input", (e) => {
+      $("readout-rule-severity").textContent = Number(e.target.value).toFixed(2);
+    });
+
+    $("rule-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const payload = {
+        name: $("rule-name").value.trim(),
+        target: $("rule-target").value,
+        action: $("rule-action").value,
+        pattern: $("rule-pattern").value,
+        severity: Number($("rule-severity").value),
+        description: $("rule-description").value.trim(),
+      };
+      try {
+        const created = await apiFetch("/__neurawaf/api/rules", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        $("rule-name").value = "";
+        $("rule-pattern").value = "";
+        $("rule-description").value = "";
+        showToast(`Created custom rule ${created.id}`);
+        refreshAll(false);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+
     // Authentication login / logout
     $("login-form").addEventListener("submit", async (e) => {
       e.preventDefault();

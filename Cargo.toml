@@ -5,6 +5,7 @@ members = [
     "crates/neurawaf-rules",
     "crates/neurawaf-ai",
     "crates/neurawaf-engine",
+    "crates/neurawaf-storage",
     "crates/neurawaf-proxy",
     "apps/neurawaf-cli",
 ]
@@ -26,6 +27,7 @@ clap = { version = "4", features = ["derive", "env"] }
 dashmap = "6"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 subtle = "2"
@@ -41,4 +43,5 @@ neurawaf-core = { path = "crates/neurawaf-core" }
 neurawaf-rules = { path = "crates/neurawaf-rules" }
 neurawaf-ai = { path = "crates/neurawaf-ai" }
 neurawaf-engine = { path = "crates/neurawaf-engine" }
+neurawaf-storage = { path = "crates/neurawaf-storage" }
 neurawaf-proxy = { path = "crates/neurawaf-proxy" }

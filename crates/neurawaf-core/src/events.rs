@@ -122,6 +122,16 @@ impl EventLog {
             guard.clear();
         }
     }
+
+    /// Hydrates the ring buffer from persisted storage (newest-first slice).
+    pub fn seed(&self, events: Vec<SecurityEvent>) {
+        if let Ok(mut guard) = self.events.write() {
+            guard.clear();
+            for ev in events.into_iter().take(self.capacity) {
+                guard.push_back(ev);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

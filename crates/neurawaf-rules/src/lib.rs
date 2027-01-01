@@ -1,7 +1,36 @@
-use neurawaf_core::models::{InspectionRequest, ThreatCategory, ThreatFinding};
-use regex::Regex;
+use std::sync::RwLock;
 
-struct Rule {
+use neurawaf_core::models::{
+    CustomRule, CustomRuleAction, InspectionRequest, RuleTarget, ThreatCategory, ThreatFinding,
+};
+use regex::{Regex, RegexBuilder};
+use thiserror::Error;
+
+const MAX_REGEX_COMPILED_SIZE: usize = 1024 * 1024; // 1 MiB safety cap
+
+#[derive(Debug, Error)]
+pub enum RuleError {
+    #[error("rule name cannot be empty")]
+    EmptyName,
+    #[error("rule pattern cannot be empty")]
+    EmptyPattern,
+    #[error("invalid regex pattern: {0}")]
+    InvalidPattern(#[from] regex::Error),
+    #[error("rule severity must be between 0.0 and 1.0")]
+    InvalidSeverity,
+    #[error("custom rule '{0}' not found")]
+    NotFound(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct RuleEvaluation {
+    pub score: f32,
+    pub findings: Vec<ThreatFinding>,
+    pub force_block: bool,
+    pub force_allow: bool,
+}
+
+struct BuiltInRule {
     id: &'static str,
     category: ThreatCategory,
     severity: f32,
@@ -10,14 +39,14 @@ struct Rule {
     target: RuleTarget,
 }
 
-#[derive(Clone, Copy)]
-enum RuleTarget {
-    Payload,
-    UserAgent,
+struct CompiledCustomRule {
+    meta: CustomRule,
+    pattern: Regex,
 }
 
 pub struct RuleEngine {
-    rules: Vec<Rule>,
+    builtin_rules: Vec<BuiltInRule>,
+    custom_rules: RwLock<Vec<CompiledCustomRule>>,
 }
 
 impl Default for RuleEngine {
@@ -102,25 +131,98 @@ impl RuleEngine {
             ),
         ];
 
-        let rules = specs
+        let builtin_rules = specs
             .into_iter()
-            .map(|(id, category, severity, description, expr, target)| Rule {
-                id,
-                category,
-                severity,
-                description,
-                pattern: Regex::new(expr).expect("built-in WAF regex must compile"),
-                target,
-            })
+            .map(
+                |(id, category, severity, description, expr, target)| BuiltInRule {
+                    id,
+                    category,
+                    severity,
+                    description,
+                    pattern: Regex::new(expr).expect("built-in WAF regex must compile"),
+                    target,
+                },
+            )
             .collect();
 
-        Self { rules }
+        Self {
+            builtin_rules,
+            custom_rules: RwLock::new(Vec::new()),
+        }
     }
 
-    /// Evaluates all built-in signature rules against normalized request fields.
-    pub fn evaluate(&self, req: &InspectionRequest) -> (f32, Vec<ThreatFinding>) {
-        let mut findings = Vec::new();
+    pub fn builtin_rule_count(&self) -> usize {
+        self.builtin_rules.len()
+    }
 
+    pub fn list_custom_rules(&self) -> Vec<CustomRule> {
+        self.custom_rules
+            .read()
+            .map(|guard| guard.iter().map(|c| c.meta.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn load_custom_rules(&self, rules: Vec<CustomRule>) {
+        let mut compiled = Vec::with_capacity(rules.len());
+        for rule in rules {
+            if let Ok(re) = compile_safe_regex(&rule.pattern) {
+                compiled.push(CompiledCustomRule {
+                    meta: rule,
+                    pattern: re,
+                });
+            }
+        }
+        if let Ok(mut guard) = self.custom_rules.write() {
+            *guard = compiled;
+        }
+    }
+
+    pub fn upsert_custom_rule(&self, rule: CustomRule) -> Result<CustomRule, RuleError> {
+        validate_custom_rule(&rule)?;
+        let pattern = compile_safe_regex(&rule.pattern)?;
+
+        if let Ok(mut guard) = self.custom_rules.write() {
+            if let Some(existing) = guard.iter_mut().find(|c| c.meta.id == rule.id) {
+                existing.meta = rule.clone();
+                existing.pattern = pattern;
+            } else {
+                guard.insert(
+                    0,
+                    CompiledCustomRule {
+                        meta: rule.clone(),
+                        pattern,
+                    },
+                );
+            }
+        }
+        Ok(rule)
+    }
+
+    pub fn set_custom_rule_enabled(
+        &self,
+        id: &str,
+        enabled: bool,
+    ) -> Result<CustomRule, RuleError> {
+        if let Ok(mut guard) = self.custom_rules.write() {
+            if let Some(existing) = guard.iter_mut().find(|c| c.meta.id == id) {
+                existing.meta.enabled = enabled;
+                return Ok(existing.meta.clone());
+            }
+        }
+        Err(RuleError::NotFound(id.to_string()))
+    }
+
+    pub fn delete_custom_rule(&self, id: &str) -> bool {
+        if let Ok(mut guard) = self.custom_rules.write() {
+            let before = guard.len();
+            guard.retain(|c| c.meta.id != id);
+            return guard.len() < before;
+        }
+        false
+    }
+
+    /// Evaluates custom exception rules, built-in OWASP rules, and custom enforcement rules.
+    pub fn evaluate(&self, req: &InspectionRequest) -> RuleEvaluation {
         let normalized_path = decode_multi_pass(&req.path, 2);
         let normalized_query = req
             .query
@@ -134,39 +236,77 @@ impl RuleEngine {
             .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
             .map(|(_, v)| v.as_str())
             .unwrap_or("");
+        let headers_blob = req
+            .headers
+            .iter()
+            .map(|(k, v)| format!("{k}: {v}"))
+            .collect::<Vec<_>>()
+            .join("\n");
 
-        let surfaces: [(&str, &str); 3] = [
-            ("path", &normalized_path),
-            ("query", &normalized_query),
-            ("body", &normalized_body),
-        ];
+        let surfaces = RequestSurfaces {
+            path: &normalized_path,
+            query: &normalized_query,
+            body: &normalized_body,
+            user_agent,
+            headers_blob: &headers_blob,
+        };
 
-        for rule in &self.rules {
-            match rule.target {
-                RuleTarget::Payload => {
-                    for (location, content) in surfaces {
-                        if !content.is_empty() && rule.pattern.is_match(content) {
-                            findings.push(ThreatFinding {
-                                rule_id: rule.id.to_string(),
-                                category: rule.category,
-                                severity: rule.severity,
-                                description: rule.description.to_string(),
-                                location: location.to_string(),
-                            });
-                            break;
-                        }
-                    }
+        // 1. Check custom explicit Allow exception rules first.
+        if let Ok(guard) = self.custom_rules.read() {
+            for custom in guard
+                .iter()
+                .filter(|c| c.meta.enabled && c.meta.action == CustomRuleAction::Allow)
+            {
+                if match_target(&custom.pattern, custom.meta.target, &surfaces).is_some() {
+                    return RuleEvaluation {
+                        score: 0.0,
+                        findings: Vec::new(),
+                        force_block: false,
+                        force_allow: true,
+                    };
                 }
-                RuleTarget::UserAgent => {
-                    if !user_agent.is_empty() && rule.pattern.is_match(user_agent) {
-                        findings.push(ThreatFinding {
-                            rule_id: rule.id.to_string(),
-                            category: rule.category,
-                            severity: rule.severity,
-                            description: rule.description.to_string(),
-                            location: "header:user-agent".to_string(),
-                        });
+            }
+        }
+
+        let mut findings = Vec::new();
+        let mut force_block = false;
+
+        // 2. Evaluate built-in OWASP rules.
+        for rule in &self.builtin_rules {
+            if let Some(location) = match_target(&rule.pattern, rule.target, &surfaces) {
+                findings.push(ThreatFinding {
+                    rule_id: rule.id.to_string(),
+                    category: rule.category,
+                    severity: rule.severity,
+                    description: rule.description.to_string(),
+                    location: location.to_string(),
+                });
+            }
+        }
+
+        // 3. Evaluate custom Block / Score rules.
+        if let Ok(guard) = self.custom_rules.read() {
+            for custom in guard
+                .iter()
+                .filter(|c| c.meta.enabled && c.meta.action != CustomRuleAction::Allow)
+            {
+                if let Some(location) = match_target(&custom.pattern, custom.meta.target, &surfaces)
+                {
+                    if custom.meta.action == CustomRuleAction::Block {
+                        force_block = true;
                     }
+                    let desc = if custom.meta.description.trim().is_empty() {
+                        format!("Matched custom rule '{}'", custom.meta.name)
+                    } else {
+                        custom.meta.description.clone()
+                    };
+                    findings.push(ThreatFinding {
+                        rule_id: custom.meta.id.clone(),
+                        category: custom.meta.category,
+                        severity: custom.meta.severity,
+                        description: desc,
+                        location: location.to_string(),
+                    });
                 }
             }
         }
@@ -175,10 +315,82 @@ impl RuleEngine {
         let benign_prob = findings
             .iter()
             .fold(1.0_f32, |acc, f| acc * (1.0 - f.severity.clamp(0.0, 1.0)));
-        let rule_score = (1.0 - benign_prob).clamp(0.0, 1.0);
+        let mut score = (1.0 - benign_prob).clamp(0.0, 1.0);
+        if force_block {
+            score = score.max(0.95);
+        }
 
-        (rule_score, findings)
+        RuleEvaluation {
+            score,
+            findings,
+            force_block,
+            force_allow: false,
+        }
     }
+}
+
+struct RequestSurfaces<'a> {
+    path: &'a str,
+    query: &'a str,
+    body: &'a str,
+    user_agent: &'a str,
+    headers_blob: &'a str,
+}
+
+fn match_target(
+    pattern: &Regex,
+    target: RuleTarget,
+    surfaces: &RequestSurfaces<'_>,
+) -> Option<&'static str> {
+    match target {
+        RuleTarget::Payload => {
+            for (loc, content) in [
+                ("path", surfaces.path),
+                ("query", surfaces.query),
+                ("body", surfaces.body),
+            ] {
+                if !content.is_empty() && pattern.is_match(content) {
+                    return Some(loc);
+                }
+            }
+            None
+        }
+        RuleTarget::Path => {
+            (!surfaces.path.is_empty() && pattern.is_match(surfaces.path)).then_some("path")
+        }
+        RuleTarget::Query => {
+            (!surfaces.query.is_empty() && pattern.is_match(surfaces.query)).then_some("query")
+        }
+        RuleTarget::Body => {
+            (!surfaces.body.is_empty() && pattern.is_match(surfaces.body)).then_some("body")
+        }
+        RuleTarget::UserAgent => (!surfaces.user_agent.is_empty()
+            && pattern.is_match(surfaces.user_agent))
+        .then_some("header:user-agent"),
+        RuleTarget::Headers => (!surfaces.headers_blob.is_empty()
+            && pattern.is_match(surfaces.headers_blob))
+        .then_some("headers"),
+    }
+}
+
+fn validate_custom_rule(rule: &CustomRule) -> Result<(), RuleError> {
+    if rule.name.trim().is_empty() {
+        return Err(RuleError::EmptyName);
+    }
+    if rule.pattern.trim().is_empty() {
+        return Err(RuleError::EmptyPattern);
+    }
+    if !(0.0..=1.0).contains(&rule.severity) {
+        return Err(RuleError::InvalidSeverity);
+    }
+    Ok(())
+}
+
+fn compile_safe_regex(pattern: &str) -> Result<Regex, RuleError> {
+    RegexBuilder::new(pattern)
+        .size_limit(MAX_REGEX_COMPILED_SIZE)
+        .build()
+        .map_err(RuleError::InvalidPattern)
 }
 
 /// Decodes percent-encoded byte sequences up to `max_passes` times to counter double-encoding evasion.
@@ -228,6 +440,8 @@ mod tests {
     use std::collections::HashMap;
     use std::net::{IpAddr, Ipv4Addr};
 
+    use chrono::Utc;
+
     use super::*;
 
     fn req(path: &str, query: Option<&str>, body: &str) -> InspectionRequest {
@@ -244,21 +458,22 @@ mod tests {
     #[test]
     fn allows_benign_request() {
         let engine = RuleEngine::new();
-        let (score, findings) = engine.evaluate(&req("/api/v1/users", Some("page=2&sort=asc"), ""));
-        assert_eq!(score, 0.0);
-        assert!(findings.is_empty());
+        let eval = engine.evaluate(&req("/api/v1/users", Some("page=2&sort=asc"), ""));
+        assert_eq!(eval.score, 0.0);
+        assert!(eval.findings.is_empty());
     }
 
     #[test]
     fn detects_url_encoded_sqli() {
         let engine = RuleEngine::new();
-        let (score, findings) = engine.evaluate(&req(
+        let eval = engine.evaluate(&req(
             "/login",
             Some("user=admin%27%20OR%20%271%27=%271"),
             "",
         ));
-        assert!(score >= 0.85);
-        assert!(findings
+        assert!(eval.score >= 0.85);
+        assert!(eval
+            .findings
             .iter()
             .any(|f| f.category == ThreatCategory::SqlInjection));
     }
@@ -266,10 +481,75 @@ mod tests {
     #[test]
     fn detects_double_encoded_traversal() {
         let engine = RuleEngine::new();
-        let (score, findings) = engine.evaluate(&req("/files/%252e%252e%252fetc/passwd", None, ""));
-        assert!(score >= 0.90);
-        assert!(findings
+        let eval = engine.evaluate(&req("/files/%252e%252e%252fetc/passwd", None, ""));
+        assert!(eval.score >= 0.90);
+        assert!(eval
+            .findings
             .iter()
             .any(|f| f.category == ThreatCategory::PathTraversal));
+    }
+
+    #[test]
+    fn supports_custom_block_allow_toggle_and_regex_validation() {
+        let engine = RuleEngine::new();
+
+        // Rejects invalid regex
+        let invalid = CustomRule {
+            id: "CUSTOM-BAD".into(),
+            name: "Bad Regex".into(),
+            description: String::new(),
+            category: ThreatCategory::CustomRule,
+            target: RuleTarget::Path,
+            pattern: "[unclosed".into(),
+            severity: 0.9,
+            action: CustomRuleAction::Block,
+            enabled: true,
+            created_at: Utc::now(),
+        };
+        assert!(engine.upsert_custom_rule(invalid).is_err());
+
+        // Custom Block rule on path
+        let block_rule = CustomRule {
+            id: "CUSTOM-ADMIN".into(),
+            name: "Block internal admin".into(),
+            description: "Block legacy admin path".into(),
+            category: ThreatCategory::CustomRule,
+            target: RuleTarget::Path,
+            pattern: r"^/secret-admin".into(),
+            severity: 0.95,
+            action: CustomRuleAction::Block,
+            enabled: true,
+            created_at: Utc::now(),
+        };
+        engine.upsert_custom_rule(block_rule).unwrap();
+        let blocked = engine.evaluate(&req("/secret-admin/panel", None, ""));
+        assert!(blocked.force_block);
+        assert!(blocked.score >= 0.95);
+
+        // Disabling rule stops matching
+        engine
+            .set_custom_rule_enabled("CUSTOM-ADMIN", false)
+            .unwrap();
+        let after_disable = engine.evaluate(&req("/secret-admin/panel", None, ""));
+        assert!(!after_disable.force_block);
+        assert_eq!(after_disable.score, 0.0);
+
+        // Allow exception rule bypasses built-in OWASP hits
+        let allow_rule = CustomRule {
+            id: "CUSTOM-ALLOW-WEBHOOK".into(),
+            name: "Allow trusted webhook".into(),
+            description: "Bypass inspection on signed webhook".into(),
+            category: ThreatCategory::CustomRule,
+            target: RuleTarget::Path,
+            pattern: r"^/webhooks/trusted$".into(),
+            severity: 0.0,
+            action: CustomRuleAction::Allow,
+            enabled: true,
+            created_at: Utc::now(),
+        };
+        engine.upsert_custom_rule(allow_rule).unwrap();
+        let allowed = engine.evaluate(&req("/webhooks/trusted", Some("q=<script>1</script>"), ""));
+        assert!(allowed.force_allow);
+        assert_eq!(allowed.score, 0.0);
     }
 }

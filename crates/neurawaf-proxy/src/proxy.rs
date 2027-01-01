@@ -4,17 +4,22 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::{to_bytes, Body};
-use axum::extract::{ConnectInfo, Query, Request, State};
+use axum::extract::{ConnectInfo, Path as AxumPath, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Response, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::IntoResponse;
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
+use chrono::Utc;
 use neurawaf_core::config::{PolicyConfig, WafConfig};
 use neurawaf_core::events::{EventLog, SecurityEvent};
 use neurawaf_core::metrics::MetricsRegistry;
-use neurawaf_core::models::{Decision, InspectionRequest};
+use neurawaf_core::models::{
+    CustomRule, CustomRuleAction, Decision, InspectionRequest, RuleTarget, ThreatCategory,
+};
 use neurawaf_engine::InspectionEngine;
+use neurawaf_rules::RuleError;
+use neurawaf_storage::Storage;
 use serde::Deserialize;
 use serde_json::json;
 use tracing::{error, info, warn};
@@ -34,6 +39,7 @@ pub struct AppState {
     pub rate_limiter: Arc<IpRateLimiter>,
     pub access_control: Arc<IpAccessControl>,
     pub auth: Arc<AuthManager>,
+    pub storage: Option<Arc<Storage>>,
     pub metrics: Arc<MetricsRegistry>,
     pub events: Arc<EventLog>,
     pub http_client: reqwest::Client,
@@ -44,7 +50,45 @@ impl AppState {
         config.validate()?;
         let engine = InspectionEngine::new(config.policy.clone(), &config.ai);
         let rate_limiter = IpRateLimiter::new(&config.rate_limit);
+        let access_control = IpAccessControl::new();
         let auth = AuthManager::from_config(&config.auth);
+        let events = EventLog::new(DEFAULT_EVENT_LOG_CAPACITY);
+
+        let storage = if config.storage.enabled {
+            let store = Storage::open(&config.storage.path, config.storage.max_events)?;
+
+            if let Some(saved_policy) = store.load_policy()? {
+                let _ = engine.update_policy(saved_policy);
+            }
+
+            let saved_ips = store.load_ip_lists()?;
+            for ip in saved_ips.allowlist {
+                access_control.add_allowed(ip);
+            }
+            for ip in saved_ips.blocklist {
+                access_control.add_blocked(ip);
+            }
+
+            let saved_rules = store.list_custom_rules()?;
+            let custom_count = saved_rules.len();
+            engine.load_custom_rules(saved_rules);
+
+            let saved_events = store.load_recent_events(DEFAULT_EVENT_LOG_CAPACITY)?;
+            let events_count = saved_events.len();
+            events.seed(saved_events);
+
+            info!(
+                db_path = %store.path_label(),
+                custom_rules = custom_count,
+                restored_events = events_count,
+                "Hydrated NeuraWAF state from SQLite storage"
+            );
+
+            Some(Arc::new(store))
+        } else {
+            None
+        };
+
         let http_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(
                 config.server.upstream_timeout_secs.max(1),
@@ -56,12 +100,22 @@ impl AppState {
             config: Arc::new(config),
             engine: Arc::new(engine),
             rate_limiter: Arc::new(rate_limiter),
-            access_control: Arc::new(IpAccessControl::new()),
+            access_control: Arc::new(access_control),
             auth: Arc::new(auth),
+            storage,
             metrics: Arc::new(MetricsRegistry::new()),
-            events: Arc::new(EventLog::new(DEFAULT_EVENT_LOG_CAPACITY)),
+            events: Arc::new(events),
             http_client,
         })
+    }
+
+    fn record_event(&self, event: SecurityEvent) {
+        if let Some(store) = &self.storage {
+            if let Err(err) = store.insert_event(&event) {
+                warn!(error = %err, "Failed persisting security event to SQLite");
+            }
+        }
+        self.events.push(event);
     }
 }
 
@@ -82,6 +136,14 @@ pub fn build_router(state: AppState) -> Router {
             get(get_ip_lists_handler)
                 .post(add_ip_list_handler)
                 .delete(remove_ip_list_handler),
+        )
+        .route(
+            "/__neurawaf/api/rules",
+            get(list_rules_handler).post(create_rule_handler),
+        )
+        .route(
+            "/__neurawaf/api/rules/{id}",
+            patch(patch_rule_handler).delete(delete_rule_handler),
         )
         .route("/__neurawaf/api/inspect", post(dry_run_inspect_handler))
         .route_layer(middleware::from_fn_with_state(
@@ -136,6 +198,7 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
         "service": "neurawaf",
         "version": env!("CARGO_PKG_VERSION"),
         "auth_enabled": state.auth.is_enabled(),
+        "storage_enabled": state.storage.is_some(),
     }))
 }
 
@@ -241,6 +304,11 @@ async fn auth_logout_handler(State(state): State<AppState>, headers: HeaderMap) 
 }
 
 async fn overview_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let storage_info = match &state.storage {
+        Some(store) => json!({ "enabled": true, "path": store.path_label() }),
+        None => json!({ "enabled": false, "path": null }),
+    };
+
     Json(json!({
         "health": {
             "status": "ok",
@@ -251,11 +319,14 @@ async fn overview_handler(State(state): State<AppState>) -> impl IntoResponse {
             "upstream": state.config.server.upstream_url,
             "auth_enabled": state.auth.is_enabled(),
         },
+        "storage": storage_info,
         "metrics": state.metrics.snapshot(),
         "events": state.events.list(100, None),
         "policy": state.engine.policy(),
         "rate_limit": state.config.rate_limit,
         "ip_lists": state.access_control.snapshot(),
+        "builtin_rule_count": state.engine.builtin_rule_count(),
+        "custom_rules": state.engine.list_custom_rules(),
     }))
 }
 
@@ -279,6 +350,11 @@ async fn list_events_handler(
 
 async fn clear_events_handler(State(state): State<AppState>) -> impl IntoResponse {
     state.events.clear();
+    if let Some(store) = &state.storage {
+        if let Err(err) = store.clear_events() {
+            warn!(error = %err, "Failed clearing persisted events from SQLite");
+        }
+    }
     Json(json!({ "cleared": true }))
 }
 
@@ -296,6 +372,11 @@ async fn update_policy_handler(
 ) -> Response<Body> {
     match state.engine.update_policy(next_policy) {
         Ok(updated) => {
+            if let Some(store) = &state.storage {
+                if let Err(err) = store.save_policy(&updated) {
+                    warn!(error = %err, "Failed persisting policy to SQLite");
+                }
+            }
             info!(
                 mode = ?updated.mode,
                 threshold = updated.block_threshold,
@@ -341,9 +422,20 @@ async fn add_ip_list_handler(
     State(state): State<AppState>,
     Json(payload): Json<IpListMutation>,
 ) -> impl IntoResponse {
-    match payload.list {
-        IpListKind::Blocklist => state.access_control.add_blocked(payload.ip),
-        IpListKind::Allowlist => state.access_control.add_allowed(payload.ip),
+    let kind_str = match payload.list {
+        IpListKind::Blocklist => {
+            state.access_control.add_blocked(payload.ip);
+            "blocklist"
+        }
+        IpListKind::Allowlist => {
+            state.access_control.add_allowed(payload.ip);
+            "allowlist"
+        }
+    };
+    if let Some(store) = &state.storage {
+        if let Err(err) = store.upsert_ip(payload.ip, kind_str) {
+            warn!(error = %err, "Failed persisting IP list entry to SQLite");
+        }
     }
     Json(state.access_control.snapshot())
 }
@@ -352,15 +444,156 @@ async fn remove_ip_list_handler(
     State(state): State<AppState>,
     Json(payload): Json<IpListMutation>,
 ) -> impl IntoResponse {
-    match payload.list {
+    let kind_str = match payload.list {
         IpListKind::Blocklist => {
             state.access_control.remove_blocked(payload.ip);
+            "blocklist"
         }
         IpListKind::Allowlist => {
             state.access_control.remove_allowed(payload.ip);
+            "allowlist"
+        }
+    };
+    if let Some(store) = &state.storage {
+        if let Err(err) = store.delete_ip(payload.ip, kind_str) {
+            warn!(error = %err, "Failed deleting IP list entry from SQLite");
         }
     }
     Json(state.access_control.snapshot())
+}
+
+async fn list_rules_handler(State(state): State<AppState>) -> impl IntoResponse {
+    Json(json!({
+        "builtin_rule_count": state.engine.builtin_rule_count(),
+        "custom_rules": state.engine.list_custom_rules(),
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateCustomRuleRequest {
+    id: Option<String>,
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default = "default_custom_category")]
+    category: ThreatCategory,
+    #[serde(default)]
+    target: RuleTarget,
+    pattern: String,
+    #[serde(default = "default_custom_severity")]
+    severity: f32,
+    #[serde(default)]
+    action: CustomRuleAction,
+    #[serde(default = "default_true")]
+    enabled: bool,
+}
+
+fn default_custom_category() -> ThreatCategory {
+    ThreatCategory::CustomRule
+}
+
+fn default_custom_severity() -> f32 {
+    0.90
+}
+
+fn default_true() -> bool {
+    true
+}
+
+async fn create_rule_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<CreateCustomRuleRequest>,
+) -> Response<Body> {
+    let id = payload
+        .id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            let short = &Uuid::new_v4().simple().to_string()[..8].to_ascii_uppercase();
+            format!("CUSTOM-{short}")
+        });
+
+    let rule = CustomRule {
+        id,
+        name: payload.name.trim().to_string(),
+        description: payload.description.trim().to_string(),
+        category: payload.category,
+        target: payload.target,
+        pattern: payload.pattern,
+        severity: payload.severity,
+        action: payload.action,
+        enabled: payload.enabled,
+        created_at: Utc::now(),
+    };
+
+    match state.engine.upsert_custom_rule(rule) {
+        Ok(saved) => {
+            if let Some(store) = &state.storage {
+                if let Err(err) = store.upsert_custom_rule(&saved) {
+                    warn!(error = %err, rule_id = %saved.id, "Failed persisting custom rule to SQLite");
+                }
+            }
+            info!(rule_id = %saved.id, name = %saved.name, action = ?saved.action, "Created custom WAF rule");
+            (StatusCode::CREATED, Json(saved)).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct PatchCustomRuleRequest {
+    enabled: bool,
+}
+
+async fn patch_rule_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(payload): Json<PatchCustomRuleRequest>,
+) -> Response<Body> {
+    match state.engine.set_custom_rule_enabled(&id, payload.enabled) {
+        Ok(updated) => {
+            if let Some(store) = &state.storage {
+                if let Err(err) = store.upsert_custom_rule(&updated) {
+                    warn!(error = %err, rule_id = %updated.id, "Failed updating custom rule in SQLite");
+                }
+            }
+            (StatusCode::OK, Json(updated)).into_response()
+        }
+        Err(RuleError::NotFound(missing)) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("custom rule '{missing}' not found") })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_rule_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response<Body> {
+    let removed = state.engine.delete_custom_rule(&id);
+    if !removed {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("custom rule '{id}' not found") })),
+        )
+            .into_response();
+    }
+    if let Some(store) = &state.storage {
+        if let Err(err) = store.delete_custom_rule(&id) {
+            warn!(error = %err, rule_id = %id, "Failed deleting custom rule from SQLite");
+        }
+    }
+    info!(rule_id = %id, "Deleted custom WAF rule");
+    (StatusCode::OK, Json(json!({ "deleted": true, "id": id }))).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -406,7 +639,7 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response<
     if acl_decision == IpAccessDecision::BlocklistDeny {
         let req_id = Uuid::new_v4().to_string();
         state.metrics.record_ip_blocked();
-        state.events.push(SecurityEvent::synthetic(
+        state.record_event(SecurityEvent::synthetic(
             req_id.clone(),
             client_ip,
             method_str,
@@ -435,7 +668,7 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response<
         if !rate_status.allowed {
             let req_id = Uuid::new_v4().to_string();
             state.metrics.record_rate_limited();
-            state.events.push(SecurityEvent::synthetic(
+            state.record_event(SecurityEvent::synthetic(
                 req_id.clone(),
                 client_ip,
                 method_str,
@@ -487,7 +720,7 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response<
     let (request_id, decision_label) = if acl_decision == IpAccessDecision::AllowlistBypass {
         let req_id = Uuid::new_v4().to_string();
         state.metrics.record_ip_allowed();
-        state.events.push(SecurityEvent::synthetic(
+        state.record_event(SecurityEvent::synthetic(
             req_id.clone(),
             client_ip,
             parts.method.as_str().to_string(),
@@ -521,9 +754,7 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response<
         // 4. Hybrid rule + AI threat inspection
         let verdict = state.engine.inspect(&inspection_req).await;
         state.metrics.record_verdict(&verdict);
-        state
-            .events
-            .push(SecurityEvent::from_verdict(&inspection_req, &verdict));
+        state.record_event(SecurityEvent::from_verdict(&inspection_req, &verdict));
 
         match verdict.decision {
             Decision::Block => {

@@ -1,6 +1,6 @@
 [package]
 name = "neurawaf-rules"
-description = "Deterministic OWASP signature rule engine and multi-pass HTTP payload normalizer for NeuraWAF"
+description = "Deterministic OWASP signature rule engine, hot-reload custom rules, and multi-pass HTTP normalizer for NeuraWAF"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,3 +10,7 @@ repository.workspace = true
 [dependencies]
 neurawaf-core.workspace = true
 regex.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+chrono.workspace = true

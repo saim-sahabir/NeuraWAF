@@ -83,6 +83,16 @@
           <span class="nav-counter" id="nav-events-count">0</span>
         </button>
 
+        <button class="nav-item" id="nav-rules" data-view="rules" type="button">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+            <polyline points="14 2 14 8 20 8" />
+            <line x1="9" y1="15" x2="15" y2="15" />
+          </svg>
+          <span>Custom Rules</span>
+          <span class="nav-counter" id="nav-rules-count">0</span>
+        </button>
+
         <button class="nav-item" id="nav-policy" data-view="policy" type="button">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M12 3l7 3v5c0 5-3.5 8.8-7 10-3.5-1.2-7-5-7-10V6l7-3z" />
@@ -104,6 +114,10 @@
         <div class="engine-meta">
           <span class="meta-label">AI Analyzer</span>
           <span class="meta-value mono" id="sidebar-analyzer">—</span>
+        </div>
+        <div class="engine-meta">
+          <span class="meta-label">Storage</span>
+          <span class="meta-value mono truncate" id="sidebar-storage">—</span>
         </div>
         <div class="engine-meta">
           <span class="meta-label">Upstream</span>
@@ -279,6 +293,81 @@
                 </tbody>
               </table>
             </div>
+          </div>
+        </section>
+
+        <!-- VIEW 2.5: CUSTOM RULES -->
+        <section class="view" id="view-rules" aria-label="Custom WAF Rules">
+          <div class="split-grid">
+            <section class="panel">
+              <div class="panel-header">
+                <h2>Create Custom Rule</h2>
+                <span class="panel-meta">Hot-reloaded &amp; persisted to SQLite</span>
+              </div>
+
+              <form id="rule-form" class="form-stack">
+                <div class="field">
+                  <label class="field-label" for="rule-name">Rule Name</label>
+                  <input type="text" id="rule-name" class="input" placeholder="e.g. Block legacy admin portal" required />
+                </div>
+
+                <div class="inline-fields">
+                  <div class="field field-grow">
+                    <label class="field-label" for="rule-target">Inspect Target</label>
+                    <select id="rule-target" class="select">
+                      <option value="payload">Full Payload (Path + Query + Body)</option>
+                      <option value="path">Request Path</option>
+                      <option value="query">Query String</option>
+                      <option value="body">Request Body</option>
+                      <option value="user_agent">User-Agent Header</option>
+                      <option value="headers">All Headers</option>
+                    </select>
+                  </div>
+
+                  <div class="field field-grow">
+                    <label class="field-label" for="rule-action">Action</label>
+                    <select id="rule-action" class="select">
+                      <option value="block">Block Immediately</option>
+                      <option value="score">Score Contribution</option>
+                      <option value="allow">Allow Exception (Bypass)</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="field">
+                  <label class="field-label" for="rule-pattern">Regex Pattern</label>
+                  <input type="text" id="rule-pattern" class="input mono" placeholder="e.g. ^/internal-admin(?:/|$)" required />
+                  <p class="field-hint">Evaluated using Rust regex syntax against normalized request surfaces.</p>
+                </div>
+
+                <div class="field">
+                  <div class="field-row">
+                    <label class="field-label" for="rule-severity">Severity Score</label>
+                    <span class="mono field-readout" id="readout-rule-severity">0.90</span>
+                  </div>
+                  <input type="range" id="rule-severity" min="0.10" max="1.00" step="0.05" value="0.90" />
+                </div>
+
+                <div class="field">
+                  <label class="field-label" for="rule-description">Description</label>
+                  <input type="text" id="rule-description" class="input" placeholder="Optional explanation shown in alerts &amp; event drawer" />
+                </div>
+
+                <div class="form-actions">
+                  <button class="btn btn-primary" id="btn-create-rule" type="submit">Create Rule</button>
+                </div>
+              </form>
+            </section>
+
+            <section class="panel">
+              <div class="panel-header">
+                <h2>Custom Ruleset</h2>
+                <span class="mono panel-meta" id="rules-summary-meta">0 custom · 8 built-in</span>
+              </div>
+              <div class="rules-list" id="rules-list">
+                <p class="empty-state">No custom rules yet. Built-in OWASP rules are active.</p>
+              </div>
+            </section>
           </div>
         </section>
 
