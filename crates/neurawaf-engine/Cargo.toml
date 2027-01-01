@@ -1,0 +1,13 @@
+[package]
+name = "neurawaf-engine"
+description = "Hybrid rule + AI inspection pipeline and policy fusion engine for NeuraWAF"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+neurawaf-ai.workspace = true
+neurawaf-core.workspace = true
+neurawaf-rules.workspace = true

@@ -1,0 +1,18 @@
+[package]
+name = "neurawaf-ai"
+description = "Pluggable AI anomaly and LLM semantic threat analyzers for NeuraWAF"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+neurawaf-core.workspace = true
+neurawaf-rules.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true

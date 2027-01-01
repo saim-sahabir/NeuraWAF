@@ -1,0 +1,40 @@
+# NeuraWAF Sample Configuration
+# Copy this file to `neurawaf.toml` and adjust for your environment.
+
+[server]
+# Address and port NeuraWAF listens on
+listen_addr = "0.0.0.0:8080"
+# Upstream web application origin URL
+upstream_url = "http://127.0.0.1:3000"
+# Maximum request body size inspected and forwarded (in bytes, default 1 MiB)
+max_body_bytes = 1048576
+# Upstream request timeout in seconds
+upstream_timeout_secs = 30
+
+[policy]
+# Enforcement mode: "block" or "monitor"
+mode = "block"
+# Combined threat score threshold (0.0 - 1.0) required to trigger enforcement
+block_threshold = 0.65
+# Weight of the deterministic signature engine vs AI analyzer (sum normalized automatically)
+rule_weight = 0.65
+ai_weight = 0.35
+
+[ai]
+# Analyzer backend: "local_statistical" (offline, zero-latency) or "openai_compatible"
+provider = "local_statistical"
+# Minimum anomaly score before escalating to an external LLM (hybrid mode)
+escalation_threshold = 0.25
+# Timeout in milliseconds for external LLM calls (falls back to local scorer on timeout)
+timeout_ms = 2500
+# Optional OpenAI-compatible endpoint (OpenAI, Ollama, vLLM, LiteLLM)
+# endpoint = "http://127.0.0.1:11434/v1/chat/completions"
+# model = "llama3.2"
+# api_key_env = "NEURAWAF_AI_API_KEY"
+
+[rate_limit]
+enabled = true
+# Maximum requests allowed per IP within the sliding window
+requests_per_window = 120
+# Sliding window duration in seconds
+window_secs = 60

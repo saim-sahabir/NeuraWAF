@@ -1,0 +1,8 @@
+/target/
+**/*.rs.bk
+*.pdb
+.env
+.env.*
+!.env.example
+neurawaf.toml
+.DS_Store

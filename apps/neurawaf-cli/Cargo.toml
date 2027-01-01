@@ -1,0 +1,22 @@
+[package]
+name = "neurawaf-cli"
+description = "CLI entrypoint and daemon runner for NeuraWAF"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "neurawaf"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+neurawaf-core.workspace = true
+neurawaf-proxy.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
