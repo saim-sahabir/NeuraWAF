@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use dashmap::DashMap;
@@ -14,6 +15,8 @@ pub struct MetricsRegistry {
     monitored_flags: AtomicU64,
     rate_limited_requests: AtomicU64,
     upstream_errors: AtomicU64,
+    alerts_sent: AtomicU64,
+    alerts_failed: AtomicU64,
     total_inspection_latency_us: AtomicU64,
     categories: DashMap<ThreatCategory, u64>,
 }
@@ -26,8 +29,18 @@ pub struct MetricsSnapshot {
     pub monitored_flags: u64,
     pub rate_limited_requests: u64,
     pub upstream_errors: u64,
+    pub alerts_sent: u64,
+    pub alerts_failed: u64,
     pub avg_inspection_latency_us: f64,
     pub threats_by_category: HashMap<ThreatCategory, u64>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PrometheusExtras {
+    pub custom_rules_total: usize,
+    pub custom_rules_enabled: usize,
+    pub ip_blocklist_size: usize,
+    pub ip_allowlist_size: usize,
 }
 
 impl MetricsRegistry {
@@ -48,6 +61,14 @@ impl MetricsRegistry {
     pub fn record_ip_allowed(&self) {
         self.total_requests.fetch_add(1, Ordering::Relaxed);
         self.allowed_requests.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_alert_sent(&self) {
+        self.alerts_sent.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_alert_failed(&self) {
+        self.alerts_failed.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_verdict(&self, verdict: &Verdict) {
@@ -106,8 +127,161 @@ impl MetricsRegistry {
             monitored_flags: self.monitored_flags.load(Ordering::Relaxed),
             rate_limited_requests: rate_limited,
             upstream_errors: self.upstream_errors.load(Ordering::Relaxed),
+            alerts_sent: self.alerts_sent.load(Ordering::Relaxed),
+            alerts_failed: self.alerts_failed.load(Ordering::Relaxed),
             avg_inspection_latency_us: avg_latency,
             threats_by_category,
         }
+    }
+
+    /// Renders metrics in Prometheus text exposition format (version 0.0.4).
+    pub fn render_prometheus(&self, extras: PrometheusExtras) -> String {
+        let snap = self.snapshot();
+        let mut out = String::with_capacity(1024);
+
+        let _ = writeln!(
+            out,
+            "# HELP neurawaf_requests_total Total HTTP requests handled by NeuraWAF."
+        );
+        let _ = writeln!(out, "# TYPE neurawaf_requests_total counter");
+        let _ = writeln!(out, "neurawaf_requests_total {}", snap.total_requests);
+
+        let _ = writeln!(
+            out,
+            "# HELP neurawaf_requests_by_decision_total HTTP requests partitioned by WAF decision."
+        );
+        let _ = writeln!(out, "# TYPE neurawaf_requests_by_decision_total counter");
+        let _ = writeln!(
+            out,
+            "neurawaf_requests_by_decision_total{{decision=\"allow\"}} {}",
+            snap.allowed_requests
+        );
+        let _ = writeln!(
+            out,
+            "neurawaf_requests_by_decision_total{{decision=\"block\"}} {}",
+            snap.blocked_requests
+        );
+        let _ = writeln!(
+            out,
+            "neurawaf_requests_by_decision_total{{decision=\"monitor_flag\"}} {}",
+            snap.monitored_flags
+        );
+        let _ = writeln!(
+            out,
+            "neurawaf_requests_by_decision_total{{decision=\"rate_limited\"}} {}",
+            snap.rate_limited_requests
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP neurawaf_upstream_errors_total Upstream forwarding errors."
+        );
+        let _ = writeln!(out, "# TYPE neurawaf_upstream_errors_total counter");
+        let _ = writeln!(
+            out,
+            "neurawaf_upstream_errors_total {}",
+            snap.upstream_errors
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP neurawaf_inspection_latency_avg_microseconds Average WAF inspection latency in microseconds."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE neurawaf_inspection_latency_avg_microseconds gauge"
+        );
+        let _ = writeln!(
+            out,
+            "neurawaf_inspection_latency_avg_microseconds {:.2}",
+            snap.avg_inspection_latency_us
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP neurawaf_threats_detected_total Threats matched by category."
+        );
+        let _ = writeln!(out, "# TYPE neurawaf_threats_detected_total counter");
+        let mut sorted_cats: Vec<(&ThreatCategory, &u64)> =
+            snap.threats_by_category.iter().collect();
+        sorted_cats.sort_by_key(|(cat, _)| category_label(**cat));
+        for (cat, count) in sorted_cats {
+            let _ = writeln!(
+                out,
+                "neurawaf_threats_detected_total{{category=\"{}\"}} {}",
+                category_label(*cat),
+                count
+            );
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP neurawaf_alerts_total Webhook alert deliveries by outcome."
+        );
+        let _ = writeln!(out, "# TYPE neurawaf_alerts_total counter");
+        let _ = writeln!(
+            out,
+            "neurawaf_alerts_total{{status=\"sent\"}} {}",
+            snap.alerts_sent
+        );
+        let _ = writeln!(
+            out,
+            "neurawaf_alerts_total{{status=\"failed\"}} {}",
+            snap.alerts_failed
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP neurawaf_custom_rules_total Total configured custom WAF rules."
+        );
+        let _ = writeln!(out, "# TYPE neurawaf_custom_rules_total gauge");
+        let _ = writeln!(
+            out,
+            "neurawaf_custom_rules_total {}",
+            extras.custom_rules_total
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP neurawaf_custom_rules_enabled Currently active custom WAF rules."
+        );
+        let _ = writeln!(out, "# TYPE neurawaf_custom_rules_enabled gauge");
+        let _ = writeln!(
+            out,
+            "neurawaf_custom_rules_enabled {}",
+            extras.custom_rules_enabled
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP neurawaf_ip_list_entries Current entries in IP access control lists."
+        );
+        let _ = writeln!(out, "# TYPE neurawaf_ip_list_entries gauge");
+        let _ = writeln!(
+            out,
+            "neurawaf_ip_list_entries{{list=\"blocklist\"}} {}",
+            extras.ip_blocklist_size
+        );
+        let _ = writeln!(
+            out,
+            "neurawaf_ip_list_entries{{list=\"allowlist\"}} {}",
+            extras.ip_allowlist_size
+        );
+
+        out
+    }
+}
+
+fn category_label(cat: ThreatCategory) -> &'static str {
+    match cat {
+        ThreatCategory::SqlInjection => "sql_injection",
+        ThreatCategory::Xss => "xss",
+        ThreatCategory::PathTraversal => "path_traversal",
+        ThreatCategory::CommandInjection => "command_injection",
+        ThreatCategory::Ssrf => "ssrf",
+        ThreatCategory::ScannerProbe => "scanner_probe",
+        ThreatCategory::StatisticalAnomaly => "statistical_anomaly",
+        ThreatCategory::AiSemantic => "ai_semantic",
+        ThreatCategory::CustomRule => "custom_rule",
     }
 }

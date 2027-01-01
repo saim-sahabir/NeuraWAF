@@ -93,6 +93,7 @@
     activeDrawerEvent: null,
     refreshTimer: null,
     policyDirty: false,
+    alertsDirty: false,
     authEnabled: true,
     authenticated: false,
     username: null,
@@ -266,6 +267,10 @@
     } else {
       $("profile-ratelimit").textContent = "Disabled";
     }
+
+    $("profile-transport").textContent = health.tls_enabled
+      ? "HTTPS (rustls) · /__neurawaf/prometheus"
+      : "HTTP · /__neurawaf/prometheus";
   }
 
   function renderMetrics(metrics) {
@@ -673,6 +678,19 @@
     });
   }
 
+  function syncAlertsForm(alerts) {
+    if (!alerts) return;
+    $("alerts-enabled").checked = Boolean(alerts.enabled);
+    $("alerts-ratelimit").checked = Boolean(alerts.alert_on_rate_limit);
+    $("alerts-format").value = alerts.format || "generic";
+    $("alerts-url").value = alerts.webhook_url || "";
+    const minScore = Number(alerts.min_score ?? 0.7);
+    $("alerts-min-score").value = minScore.toFixed(2);
+    $("readout-alerts-score").textContent = minScore.toFixed(2);
+    $("alerts-cooldown").value = String(alerts.cooldown_secs ?? 60);
+    state.alertsDirty = false;
+  }
+
   async function refreshAll(forcePolicySync = false) {
     try {
       const snapshot = await apiFetch("/__neurawaf/api/overview");
@@ -688,6 +706,7 @@
       $("sidebar-storage").textContent = storage.enabled
         ? `SQLite (${storage.path || "neurawaf.db"})`
         : "In-Memory";
+      $("alerts-delivery-stats").textContent = `${Number(metrics.alerts_sent || 0)} sent · ${Number(metrics.alerts_failed || 0)} failed`;
 
       state.events = Array.isArray(snapshot.events) ? snapshot.events : [];
       renderHealthAndProfile(health, policyPayload, ipLists);
@@ -697,6 +716,9 @@
       renderCustomRules(snapshot.custom_rules, snapshot.builtin_rule_count);
       if (forcePolicySync || !state.policyDirty) {
         syncPolicyForm(policyPayload.policy);
+      }
+      if (forcePolicySync || !state.alertsDirty) {
+        syncAlertsForm(snapshot.alerts);
       }
     } catch (err) {
       if (err && err.status === 401) return;
@@ -886,6 +908,52 @@
         $("rule-pattern").value = "";
         $("rule-description").value = "";
         showToast(`Created custom rule ${created.id}`);
+        refreshAll(false);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+
+    // Webhook Alerts form
+    ["alerts-enabled", "alerts-ratelimit", "alerts-format", "alerts-url", "alerts-cooldown"].forEach((id) => {
+      $(id).addEventListener("change", () => {
+        state.alertsDirty = true;
+      });
+    });
+
+    $("alerts-min-score").addEventListener("input", (e) => {
+      state.alertsDirty = true;
+      $("readout-alerts-score").textContent = Number(e.target.value).toFixed(2);
+    });
+
+    $("alerts-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const rawUrl = $("alerts-url").value.trim();
+      const payload = {
+        enabled: $("alerts-enabled").checked,
+        format: $("alerts-format").value,
+        webhook_url: rawUrl || null,
+        webhook_url_env: "NEURAWAF_WEBHOOK_URL",
+        min_score: Number($("alerts-min-score").value),
+        cooldown_secs: Math.max(0, Number($("alerts-cooldown").value || 0)),
+        alert_on_rate_limit: $("alerts-ratelimit").checked,
+      };
+      try {
+        const updated = await apiFetch("/__neurawaf/api/alerts", {
+          method: "PUT",
+          body: JSON.stringify(payload),
+        });
+        syncAlertsForm(updated);
+        showToast("Webhook alert settings saved");
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+
+    $("btn-test-alert").addEventListener("click", async () => {
+      try {
+        await apiFetch("/__neurawaf/api/alerts/test", { method: "POST" });
+        showToast("Test webhook alert delivered");
         refreshAll(false);
       } catch (err) {
         showToast(err.message, true);

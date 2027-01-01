@@ -1,0 +1,48 @@
+services:
+  neurawaf:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: neurawaf
+    restart: unless-stopped
+    ports:
+      - "${NEURAWAF_PORT:-8080}:8080"
+    environment:
+      NEURAWAF_LISTEN_ADDR: "0.0.0.0:8080"
+      NEURAWAF_UPSTREAM_URL: "${NEURAWAF_UPSTREAM_URL:-http://demo-upstream:5678}"
+      NEURAWAF_MODE: "${NEURAWAF_MODE:-block}"
+      NEURAWAF_ADMIN_USERNAME: "${NEURAWAF_ADMIN_USERNAME:-admin}"
+      NEURAWAF_ADMIN_PASSWORD: "${NEURAWAF_ADMIN_PASSWORD:-change-me-in-prod}"
+      NEURAWAF_API_TOKEN: "${NEURAWAF_API_TOKEN:-neurawaf-prom-token}"
+      NEURAWAF_WEBHOOK_URL: "${NEURAWAF_WEBHOOK_URL:-}"
+      NEURAWAF_WEBHOOK_FORMAT: "${NEURAWAF_WEBHOOK_FORMAT:-generic}"
+      NEURAWAF_DB_PATH: "/var/lib/neurawaf/neurawaf.db"
+      NEURAWAF_JSON_LOGS: "${NEURAWAF_JSON_LOGS:-true}"
+    volumes:
+      - neurawaf_data:/var/lib/neurawaf
+      # Uncomment to mount PEM TLS certificates and set NEURAWAF_TLS_CERT / NEURAWAF_TLS_KEY:
+      # - ./deploy/certs:/etc/neurawaf/certs:ro
+    depends_on:
+      - demo-upstream
+
+  demo-upstream:
+    image: hashicorp/http-echo:1.0
+    container_name: neurawaf-demo-upstream
+    restart: unless-stopped
+    command: ["-listen=:5678", "-text={\"status\":\"ok\",\"upstream\":\"demo-backend\"}"]
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: neurawaf-prometheus
+    restart: unless-stopped
+    ports:
+      - "${PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    depends_on:
+      - neurawaf
+
+volumes:
+  neurawaf_data:
+  prometheus_data:

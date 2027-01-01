@@ -3,8 +3,8 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 use clap::Parser;
-use neurawaf_core::config::{WafConfig, WafMode};
-use neurawaf_proxy::{build_router, AppState};
+use neurawaf_core::config::{AlertFormat, WafConfig, WafMode};
+use neurawaf_proxy::{build_router, build_tls_acceptor, serve_tls, AppState};
 use tokio::net::TcpListener;
 use tokio::signal;
 use tracing::{info, warn};
@@ -21,7 +21,7 @@ struct Cli {
     #[arg(short, long, env = "NEURAWAF_CONFIG")]
     config: Option<PathBuf>,
 
-    /// Override listen address (e.g. 0.0.0.0:8080)
+    /// Override listen address (e.g. 0.0.0.0:8080 or 0.0.0.0:8443)
     #[arg(long, env = "NEURAWAF_LISTEN_ADDR")]
     listen: Option<String>,
 
@@ -56,6 +56,22 @@ struct Cli {
     /// Disable SQLite persistence (run purely in memory)
     #[arg(long, env = "NEURAWAF_NO_STORAGE", default_value_t = false)]
     no_storage: bool,
+
+    /// Path to PEM TLS certificate chain (enables native HTTPS when paired with --tls-key)
+    #[arg(long, env = "NEURAWAF_TLS_CERT")]
+    tls_cert: Option<String>,
+
+    /// Path to PEM TLS private key (enables native HTTPS when paired with --tls-cert)
+    #[arg(long, env = "NEURAWAF_TLS_KEY")]
+    tls_key: Option<String>,
+
+    /// Optional webhook alert URL (enables webhook alerting when provided)
+    #[arg(long, env = "NEURAWAF_WEBHOOK_URL")]
+    webhook_url: Option<String>,
+
+    /// Webhook alert format ("generic", "slack", or "discord")
+    #[arg(long, env = "NEURAWAF_WEBHOOK_FORMAT")]
+    webhook_format: Option<String>,
 
     /// Output structured JSON logs
     #[arg(long, env = "NEURAWAF_JSON_LOGS", default_value_t = false)]
@@ -104,6 +120,35 @@ async fn main() -> anyhow::Result<()> {
     if cli.no_storage {
         config.storage.enabled = false;
     }
+    if let Some(cert) = cli.tls_cert {
+        config.tls.cert_path = Some(cert);
+        config.tls.enabled = true;
+    }
+    if let Some(key) = cli.tls_key {
+        config.tls.key_path = Some(key);
+        config.tls.enabled = true;
+    }
+    if config.tls.enabled {
+        config.auth.secure_cookie = true;
+    }
+    if let Some(webhook_url) = cli.webhook_url {
+        if !webhook_url.trim().is_empty() {
+            config.alerts.webhook_url = Some(webhook_url);
+            config.alerts.enabled = true;
+        }
+    }
+    if let Some(fmt) = cli.webhook_format {
+        config.alerts.format = match fmt.to_ascii_lowercase().as_str() {
+            "generic" => AlertFormat::Generic,
+            "slack" => AlertFormat::Slack,
+            "discord" => AlertFormat::Discord,
+            other => {
+                anyhow::bail!(
+                    "invalid --webhook-format '{other}': expected 'generic', 'slack', or 'discord'"
+                )
+            }
+        };
+    }
 
     config.validate()?;
 
@@ -126,28 +171,47 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let router = build_router(state);
-
     let listener = TcpListener::bind(listen_addr)
         .await
         .with_context(|| format!("failed to bind {listen_addr}"))?;
 
+    let scheme = if config.tls.enabled { "https" } else { "http" };
     info!(
         listen = %listen_addr,
-        panel_url = %format!("http://{listen_addr}/__neurawaf/"),
+        panel_url = %format!("{scheme}://{listen_addr}/__neurawaf/"),
+        prometheus_url = %format!("{scheme}://{listen_addr}/__neurawaf/prometheus"),
         upstream = %config.server.upstream_url,
         mode = ?config.policy.mode,
         ai_provider = ?config.ai.provider,
         auth_enabled = config.auth.enabled,
+        tls_enabled = config.tls.enabled,
         "NeuraWAF started"
     );
 
-    axum::serve(
-        listener,
-        router.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_signal())
-    .await
-    .context("server exited with error")?;
+    if config.tls.enabled {
+        let cert_path = config
+            .tls
+            .cert_path
+            .as_deref()
+            .context("tls.cert_path missing")?;
+        let key_path = config
+            .tls
+            .key_path
+            .as_deref()
+            .context("tls.key_path missing")?;
+        let acceptor = build_tls_acceptor(cert_path, key_path)?;
+        serve_tls(listener, acceptor, router, shutdown_signal())
+            .await
+            .context("TLS server exited with error")?;
+    } else {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .context("server exited with error")?;
+    }
 
     info!("NeuraWAF shut down cleanly");
     Ok(())

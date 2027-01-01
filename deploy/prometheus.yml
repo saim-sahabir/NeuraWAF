@@ -1,0 +1,13 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: "neurawaf"
+    metrics_path: "/__neurawaf/prometheus"
+    authorization:
+      type: Bearer
+      # Must match NEURAWAF_API_TOKEN in docker-compose.yml / .env
+      credentials: "neurawaf-prom-token"
+    static_configs:
+      - targets: ["neurawaf:8080"]

@@ -60,3 +60,24 @@ enabled = true
 path = "neurawaf.db"
 # Maximum historical security events retained in SQLite
 max_events = 10000
+
+[tls]
+# Enable native HTTPS/TLS termination (HTTP/1.1 + HTTP/2 via rustls)
+enabled = false
+# cert_path = "/etc/neurawaf/certs/fullchain.pem"
+# key_path = "/etc/neurawaf/certs/privkey.pem"
+
+[alerts]
+# Enable asynchronous webhook alerting on blocked/flagged threats
+enabled = false
+# Payload format: "generic", "slack", or "discord"
+format = "generic"
+# Direct webhook URL or leave commented and pass via NEURAWAF_WEBHOOK_URL env var
+# webhook_url = "https://hooks.slack.com/services/T000/B000/XXXX"
+webhook_url_env = "NEURAWAF_WEBHOOK_URL"
+# Minimum combined threat score required to trigger an alert (0.0 - 1.0)
+min_score = 0.70
+# Per-(IP, path) cooldown window in seconds to suppress alert storms
+cooldown_secs = 60
+# Also alert when an IP exceeds rate limits (429)
+alert_on_rate_limit = false

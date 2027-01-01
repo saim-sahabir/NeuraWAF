@@ -74,14 +74,46 @@ Client Request
 | `/__neurawaf/api/auth/status` | `GET` | Public | Check auth enforcement and current session state |
 | `/__neurawaf/api/auth/login` | `POST` | Public (rate limited) | Authenticate with username/password and set `HttpOnly` session cookie |
 | `/__neurawaf/api/auth/logout` | `POST` | Public | Revoke active session token and clear cookie |
-| `/__neurawaf/metrics` | `GET` | Protected | Real-time counters, average latency, and category breakdown |
+| `/__neurawaf/metrics` | `GET` | Protected | Real-time JSON counters, average latency, and category breakdown |
+| `/__neurawaf/prometheus` | `GET` | Protected | Prometheus text exposition format (`0.0.4`) for Grafana / Prometheus |
 | `/__neurawaf/api/overview` | `GET` | Protected | Consolidated snapshot for the Web Control Panel |
 | `/__neurawaf/api/events` | `GET`, `DELETE` | Protected | Query or clear recent security events (`?limit=50&decision=block`) |
 | `/__neurawaf/api/rules` | `GET`, `POST` | Protected | List built-in/custom rules or create a new custom regex rule |
 | `/__neurawaf/api/rules/{id}` | `PATCH`, `DELETE` | Protected | Toggle enabled state or delete a custom rule live |
 | `/__neurawaf/api/policy` | `GET`, `PUT` | Protected | Inspect or update enforcement mode, threshold, and weights live |
+| `/__neurawaf/api/alerts` | `GET`, `PUT` | Protected | Inspect or update webhook alerting (Slack, Discord, Generic JSON) |
+| `/__neurawaf/api/alerts/test` | `POST` | Protected | Send a synchronous test webhook alert to verify delivery |
 | `/__neurawaf/api/ip-lists` | `GET`, `POST`, `DELETE` | Protected | Manage runtime IP blocklist and allowlist |
 | `/__neurawaf/api/inspect` | `POST` | Protected | Dry-run payload inspection through the live hybrid engine |
+
+## Production Operations
+
+### Native HTTPS / TLS Termination (`rustls`)
+
+```bash
+NEURAWAF_ADMIN_PASSWORD="change-me" \
+cargo run -p neurawaf-cli -- \
+  --listen 0.0.0.0:8443 \
+  --upstream http://127.0.0.1:3000 \
+  --tls-cert /etc/neurawaf/certs/fullchain.pem \
+  --tls-key /etc/neurawaf/certs/privkey.pem
+```
+
+Supports HTTP/1.1 + HTTP/2 ALPN and automatically enables `Secure` session cookies.
+
+### Webhook Alerting (Slack, Discord, Generic JSON)
+
+Pass `--webhook-url` / `NEURAWAF_WEBHOOK_URL` and `--webhook-format slack|discord|generic`, or configure & test live from **Policy & Access → Webhook Alerting** in the Web Control Panel.
+
+### Docker Compose Stack (NeuraWAF + SQLite + Prometheus)
+
+```bash
+cp deploy/.env.example .env
+docker compose up -d --build
+```
+
+- Web Control Panel: `http://127.0.0.1:8080/__neurawaf/`
+- Prometheus UI (scraping `/__neurawaf/prometheus` with Bearer token): `http://127.0.0.1:9090`
 
 ## Quick Start
 

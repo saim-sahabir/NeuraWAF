@@ -226,6 +226,10 @@
                   <dt>Rate Limiting</dt>
                   <dd class="mono" id="profile-ratelimit">—</dd>
                 </div>
+                <div class="profile-row">
+                  <dt>Transport / Telemetry</dt>
+                  <dd class="mono" id="profile-transport">—</dd>
+                </div>
               </dl>
             </section>
           </div>
@@ -461,6 +465,60 @@
               </div>
             </section>
           </div>
+
+          <section class="panel">
+            <div class="panel-header">
+              <h2>Webhook Alerting (Slack, Discord, Generic JSON)</h2>
+              <span class="mono panel-meta" id="alerts-delivery-stats">0 sent · 0 failed</span>
+            </div>
+
+            <form id="alerts-form" class="form-stack">
+              <div class="inline-fields">
+                <label class="toggle-inline" for="alerts-enabled">
+                  <input type="checkbox" id="alerts-enabled" />
+                  <span>Enable webhook alerts</span>
+                </label>
+                <label class="toggle-inline" for="alerts-ratelimit">
+                  <input type="checkbox" id="alerts-ratelimit" />
+                  <span>Alert on rate limit (429)</span>
+                </label>
+              </div>
+
+              <div class="inline-fields">
+                <div class="field field-sm" style="width: 170px;">
+                  <label class="field-label" for="alerts-format">Payload Format</label>
+                  <select id="alerts-format" class="select">
+                    <option value="generic">Generic JSON</option>
+                    <option value="slack">Slack</option>
+                    <option value="discord">Discord</option>
+                  </select>
+                </div>
+                <div class="field field-grow">
+                  <label class="field-label" for="alerts-url">Webhook URL</label>
+                  <input type="url" id="alerts-url" class="input mono" placeholder="https://hooks.slack.com/services/... (or set NEURAWAF_WEBHOOK_URL)" />
+                </div>
+              </div>
+
+              <div class="inline-fields">
+                <div class="field field-grow">
+                  <div class="field-row">
+                    <label class="field-label" for="alerts-min-score">Min Threat Score</label>
+                    <span class="mono field-readout" id="readout-alerts-score">0.70</span>
+                  </div>
+                  <input type="range" id="alerts-min-score" min="0.10" max="1.00" step="0.05" value="0.70" />
+                </div>
+                <div class="field field-sm" style="width: 180px;">
+                  <label class="field-label" for="alerts-cooldown">Cooldown (sec)</label>
+                  <input type="number" id="alerts-cooldown" class="input mono" min="0" max="3600" value="60" />
+                </div>
+              </div>
+
+              <div class="form-actions">
+                <button class="btn btn-primary" id="btn-save-alerts" type="submit">Save Alert Settings</button>
+                <button class="btn btn-secondary" id="btn-test-alert" type="button">Send Test Alert</button>
+              </div>
+            </form>
+          </section>
         </section>
 
         <!-- VIEW 4: THREAT PLAYGROUND -->
