@@ -10,6 +10,8 @@ repository.workspace = true
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
+chrono.workspace = true
+dashmap.workspace = true
 neurawaf-core.workspace = true
 neurawaf-rules.workspace = true
 reqwest.workspace = true

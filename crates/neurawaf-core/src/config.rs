@@ -96,6 +96,12 @@ pub struct AiConfig {
     pub endpoint: Option<String>,
     pub model: Option<String>,
     pub api_key_env: String,
+    /// Track per-IP rolling behavioral patterns, scan breadth, and cross-request offense memory.
+    pub behavioral_profiling: bool,
+    /// Learn per-endpoint streaming payload size and Shannon entropy baselines from clean traffic.
+    pub adaptive_baseline: bool,
+    /// Enable built-in OWASP LLM01 prompt-injection and jailbreak guardrail signatures.
+    pub prompt_injection_guard: bool,
 }
 
 impl Default for AiConfig {
@@ -107,6 +113,9 @@ impl Default for AiConfig {
             endpoint: None,
             model: None,
             api_key_env: "NEURAWAF_AI_API_KEY".to_string(),
+            behavioral_profiling: true,
+            adaptive_baseline: true,
+            prompt_injection_guard: true,
         }
     }
 }

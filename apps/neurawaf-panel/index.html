@@ -93,6 +93,15 @@
           <span class="nav-counter" id="nav-rules-count">0</span>
         </button>
 
+        <button class="nav-item" id="nav-ai" data-view="ai" type="button">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1" />
+          </svg>
+          <span>AI Defense</span>
+          <span class="nav-counter" id="nav-ai-risk-count">0</span>
+        </button>
+
         <button class="nav-item" id="nav-policy" data-view="policy" type="button">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M12 3l7 3v5c0 5-3.5 8.8-7 10-3.5-1.2-7-5-7-10V6l7-3z" />
@@ -366,13 +375,100 @@
             <section class="panel">
               <div class="panel-header">
                 <h2>Custom Ruleset</h2>
-                <span class="mono panel-meta" id="rules-summary-meta">0 custom · 8 built-in</span>
+                <span class="mono panel-meta" id="rules-summary-meta">0 custom · 10 built-in</span>
               </div>
               <div class="rules-list" id="rules-list">
                 <p class="empty-state">No custom rules yet. Built-in OWASP rules are active.</p>
               </div>
             </section>
           </div>
+        </section>
+
+        <!-- VIEW 2.75: AI DEFENSE INTELLIGENCE -->
+        <section class="view" id="view-ai" aria-label="AI Defense Intelligence">
+          <div class="kpi-grid">
+            <article class="kpi-card">
+              <span class="kpi-label">Behavioral Bot Profiler</span>
+              <div class="cap-status-row">
+                <span class="badge badge-allow" id="ai-cap-behavior">Enabled</span>
+              </div>
+              <span class="kpi-sub" id="ai-cap-risky-count">0 elevated IP profiles</span>
+            </article>
+
+            <article class="kpi-card">
+              <span class="kpi-label">Adaptive Traffic Baselines</span>
+              <div class="cap-status-row">
+                <span class="badge badge-allow" id="ai-cap-baseline">Enabled</span>
+              </div>
+              <span class="kpi-sub" id="ai-cap-baselines-count">0 learned endpoints</span>
+            </article>
+
+            <article class="kpi-card">
+              <span class="kpi-label">LLM Prompt Guardrails</span>
+              <div class="cap-status-row">
+                <span class="badge badge-allow" id="ai-cap-prompt">Enabled</span>
+              </div>
+              <span class="kpi-sub">OWASP LLM01 (PROMPT-001 / 002)</span>
+            </article>
+
+            <article class="kpi-card">
+              <span class="kpi-label">Active AI Analyzer</span>
+              <strong class="kpi-value mono" id="ai-cap-analyzer" style="font-size: 18px;">local_statistical</strong>
+              <span class="kpi-sub">Cross-request memory + Welford stats</span>
+            </article>
+          </div>
+
+          <section class="panel">
+            <div class="panel-header">
+              <h2>Behavioral IP Risk Profiles</h2>
+              <span class="panel-meta">Rolling 5m scan breadth, burst cadence &amp; decayed offense memory</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Client IP</th>
+                    <th>Risk Score</th>
+                    <th>Req / Offenses</th>
+                    <th>Unique Paths</th>
+                    <th>Signals</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="ai-risky-ips-body">
+                  <tr>
+                    <td colspan="6" class="empty-cell">No elevated behavioral IP profiles recorded yet.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <section class="panel">
+            <div class="panel-header">
+              <h2>Adaptive Endpoint Baselines</h2>
+              <span class="panel-meta">Streaming Welford mean/variance learned strictly from clean traffic (≥10 samples to activate)</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Endpoint Template</th>
+                    <th>Samples</th>
+                    <th>Mean Payload Size</th>
+                    <th>Mean Entropy</th>
+                    <th>Status</th>
+                    <th>Updated</th>
+                  </tr>
+                </thead>
+                <tbody id="ai-baselines-body">
+                  <tr>
+                    <td colspan="6" class="empty-cell">No endpoint baselines learned yet. Clean allowed requests automatically train endpoint profiles.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
         </section>
 
         <!-- VIEW 3: POLICY & ACCESS -->
@@ -537,6 +633,7 @@
                 <button class="preset-btn" data-preset="traversal" type="button">Path Traversal</button>
                 <button class="preset-btn" data-preset="cmdi" type="button">Command Injection</button>
                 <button class="preset-btn" data-preset="ssrf" type="button">SSRF Metadata</button>
+                <button class="preset-btn" data-preset="prompt_injection" type="button">Prompt Injection</button>
                 <button class="preset-btn" data-preset="zeroday" type="button">Obfuscated Payload</button>
               </div>
 

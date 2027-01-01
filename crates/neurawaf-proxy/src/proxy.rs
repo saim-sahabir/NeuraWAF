@@ -8,7 +8,7 @@ use axum::extract::{ConnectInfo, Path as AxumPath, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Response, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::IntoResponse;
-use axum::routing::{get, patch, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use neurawaf_core::config::{AlertsConfig, PolicyConfig, WafConfig};
@@ -161,6 +161,11 @@ pub fn build_router(state: AppState) -> Router {
             get(get_alerts_handler).put(update_alerts_handler),
         )
         .route("/__neurawaf/api/alerts/test", post(test_alert_handler))
+        .route("/__neurawaf/api/ai-intel", get(ai_intel_handler))
+        .route(
+            "/__neurawaf/api/ai-intel/ip/{ip}",
+            delete(reset_ip_behavior_handler),
+        )
         .route("/__neurawaf/api/inspect", post(dry_run_inspect_handler))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -346,6 +351,7 @@ async fn overview_handler(State(state): State<AppState>) -> impl IntoResponse {
         "ip_lists": state.access_control.snapshot(),
         "builtin_rule_count": state.engine.builtin_rule_count(),
         "custom_rules": state.engine.list_custom_rules(),
+        "ai_intel": state.engine.ai_intel_snapshot(25),
     }))
 }
 
@@ -674,6 +680,38 @@ async fn delete_rule_handler(
     (StatusCode::OK, Json(json!({ "deleted": true, "id": id }))).into_response()
 }
 
+async fn ai_intel_handler(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.engine.ai_intel_snapshot(50))
+}
+
+async fn reset_ip_behavior_handler(
+    State(state): State<AppState>,
+    AxumPath(ip_raw): AxumPath<String>,
+) -> Response<Body> {
+    let ip: IpAddr = match ip_raw.trim().parse() {
+        Ok(addr) => addr,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("invalid IP address '{ip_raw}'") })),
+            )
+                .into_response();
+        }
+    };
+
+    let reset = state.engine.reset_ip_behavior(ip);
+    info!(client_ip = %ip, reset, "Cleared behavioral AI risk profile for IP");
+    (
+        StatusCode::OK,
+        Json(json!({
+            "reset": reset,
+            "ip": ip.to_string(),
+            "ai_intel": state.engine.ai_intel_snapshot(25),
+        })),
+    )
+        .into_response()
+}
+
 #[derive(Debug, Deserialize)]
 struct DryRunInspectPayload {
     method: Option<String>,
@@ -702,7 +740,7 @@ async fn dry_run_inspect_handler(
         headers,
         payload.body.unwrap_or_default(),
     );
-    let verdict = state.engine.inspect(&req).await;
+    let verdict = state.engine.inspect_with_feedback(&req, false).await;
     Json(verdict)
 }
 

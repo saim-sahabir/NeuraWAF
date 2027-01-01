@@ -47,9 +47,11 @@ Client Request
 
 - **Async Rust Reverse Proxy (`axum` + `tokio` + `reqwest`)**: High-concurrency forwarding with bounded body inspection and graceful shutdown.
 - **Hybrid Detection Engine**:
-  - **Deterministic & Custom Rule Engine (`neurawaf-rules`)**: Multi-pass percent-decoding normalization + built-in OWASP signatures (SQLi, XSS, Path Traversal, Command Injection, SSRF, scanners) + **hot-reloaded Custom WAF Rules** (`Block`, `Score`, and `Allow` exception actions with size-capped regex validation).
-  - **Pluggable AI Analyzer (`neurawaf-ai`)**:
-    - `local_statistical` (default): Zero-dependency, sub-millisecond statistical/lexical anomaly scorer (Shannon entropy, metacharacter density, encoding obfuscation ratios, lexical exploit signals).
+  - **Deterministic, Prompt-Injection & Custom Rule Engine (`neurawaf-rules`)**: Multi-pass percent-decoding normalization + built-in OWASP signatures (SQLi, XSS, Path Traversal, Command Injection, SSRF, scanners) + **OWASP LLM01 Prompt-Injection Guardrails** (`PROMPT-001`/`PROMPT-002` blocking jailbreaks, system-prompt extraction, and role-delimiter injection) + **hot-reloaded Custom WAF Rules** (`Block`, `Score`, and `Allow` exception actions with size-capped regex validation).
+  - **Next-Gen AI Analyzer (`neurawaf-ai`)**:
+    - `local_statistical` (default): Zero-dependency, sub-millisecond statistical/lexical anomaly scorer (Shannon entropy, metacharacter density, encoding obfuscation ratios, lexical & prompt-injection exploit signals).
+    - **Behavioral Bot Profiling**: Lock-free per-IP rolling memory tracking endpoint scan breadth, burst cadence, headless/automation User-Agents, and exponentially-decayed cross-request offense reputation.
+    - **Adaptive Traffic Baselines**: Per-endpoint Welford streaming mean/variance models (auto-normalizing numeric/UUID/hex path IDs to `:id`) trained exclusively on clean low-risk traffic to flag payload-size and entropy Z-score spikes without baseline poisoning.
     - `openai_compatible`: Hybrid two-stage inspector that escalates borderline/suspicious traffic to any OpenAI-compatible Chat Completions endpoint (OpenAI, Ollama, vLLM, LiteLLM) with timeout protection and automatic fallback.
 - **SQLite Persistence (`neurawaf-storage`)**: Embedded WAL-mode SQLite (`rusqlite` bundled, zero external DB server) persists runtime policies, IP blocklist/allowlist entries, custom rules, and security events across restarts (`--db-path` or `--no-storage`).
 - **Embedded Web Control Panel (`apps/neurawaf-panel`)**: Served directly at `/__neurawaf/` with zero external runtime dependencies:
@@ -57,8 +59,9 @@ Client Request
   - **Overview**: Live KPIs, threat category breakdown bars, active protection profile, and recent traffic table with slide-over event inspection drawer.
   - **Live Events**: Filterable & searchable request telemetry log with matched OWASP/custom rules, AI signals, and one-click client IP blocking.
   - **Custom Rules**: Create, toggle, and delete hot-reloaded regex rules (`Block`, `Score`, `Allow` exception) persisted immediately to SQLite.
-  - **Policy & Access**: Live runtime tuning of enforcement mode (`block` / `monitor`), block threshold, rule/AI fusion weights, and IP blocklist/allowlist management with zero restarts.
-  - **Threat Playground**: Interactive dry-run request workbench with built-in OWASP/obfuscation presets to test the live engine safely.
+  - **AI Defense**: Live view of behavioral IP risk profiles (with one-click reset or block), learned endpoint baselines (active vs learning), and AI defense capability status.
+  - **Policy & Access**: Live runtime tuning of enforcement mode (`block` / `monitor`), block threshold, rule/AI fusion weights, webhook alerts, and IP blocklist/allowlist management with zero restarts.
+  - **Threat Playground**: Interactive dry-run request workbench (isolated from live behavioral/baseline memory) with OWASP, obfuscation, and LLM Prompt Injection presets.
 - **Control Plane Authentication (Secure by Default)**:
   - Protects `/__neurawaf/metrics` and all `/__neurawaf/api/*` endpoints using constant-time credential verification (`subtle`).
   - Supports **Session Cookies** (UI login), **Bearer API Tokens** (`NEURAWAF_API_TOKEN` for automation/CI), and **HTTP Basic Auth**.
@@ -80,6 +83,8 @@ Client Request
 | `/__neurawaf/api/events` | `GET`, `DELETE` | Protected | Query or clear recent security events (`?limit=50&decision=block`) |
 | `/__neurawaf/api/rules` | `GET`, `POST` | Protected | List built-in/custom rules or create a new custom regex rule |
 | `/__neurawaf/api/rules/{id}` | `PATCH`, `DELETE` | Protected | Toggle enabled state or delete a custom rule live |
+| `/__neurawaf/api/ai-intel` | `GET` | Protected | Inspect behavioral IP risk profiles and learned endpoint baselines |
+| `/__neurawaf/api/ai-intel/ip/{ip}` | `DELETE` | Protected | Reset behavioral risk memory for a specific client IP |
 | `/__neurawaf/api/policy` | `GET`, `PUT` | Protected | Inspect or update enforcement mode, threshold, and weights live |
 | `/__neurawaf/api/alerts` | `GET`, `PUT` | Protected | Inspect or update webhook alerting (Slack, Discord, Generic JSON) |
 | `/__neurawaf/api/alerts/test` | `POST` | Protected | Send a synchronous test webhook alert to verify delivery |

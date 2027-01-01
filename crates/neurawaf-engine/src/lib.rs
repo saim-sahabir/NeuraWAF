@@ -1,6 +1,8 @@
+use std::net::IpAddr;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
+pub use neurawaf_ai::AiIntelSnapshot;
 use neurawaf_ai::{build_analyzer, AiAnalyzer};
 use neurawaf_core::config::{AiConfig, ConfigError, PolicyConfig, WafMode};
 use neurawaf_core::models::{AiAssessment, CustomRule, Decision, InspectionRequest, Verdict};
@@ -15,7 +17,11 @@ pub struct InspectionEngine {
 impl InspectionEngine {
     pub fn new(policy: PolicyConfig, ai_config: &AiConfig) -> Self {
         let analyzer: Arc<dyn AiAnalyzer> = Arc::from(build_analyzer(ai_config));
-        Self::with_analyzer(policy, analyzer)
+        Self {
+            rules: RuleEngine::with_prompt_injection_guard(ai_config.prompt_injection_guard),
+            ai: analyzer,
+            policy: RwLock::new(policy),
+        }
     }
 
     pub fn with_analyzer(policy: PolicyConfig, ai: Arc<dyn AiAnalyzer>) -> Self {
@@ -28,6 +34,14 @@ impl InspectionEngine {
 
     pub fn analyzer_name(&self) -> &'static str {
         self.ai.name()
+    }
+
+    pub fn ai_intel_snapshot(&self, limit: usize) -> AiIntelSnapshot {
+        self.ai.intel_snapshot(limit)
+    }
+
+    pub fn reset_ip_behavior(&self, ip: IpAddr) -> bool {
+        self.ai.reset_ip_behavior(ip)
     }
 
     pub fn builtin_rule_count(&self) -> usize {
@@ -90,6 +104,16 @@ impl InspectionEngine {
     }
 
     pub async fn inspect(&self, req: &InspectionRequest) -> Verdict {
+        self.inspect_with_feedback(req, true).await
+    }
+
+    /// Evaluates a request through rules and AI. Pass `record_feedback = false` for dry-run
+    /// playground checks so simulated requests do not pollute live behavioral memory or baselines.
+    pub async fn inspect_with_feedback(
+        &self,
+        req: &InspectionRequest,
+        record_feedback: bool,
+    ) -> Verdict {
         let started = Instant::now();
         let policy = self.policy();
 
@@ -115,7 +139,7 @@ impl InspectionEngine {
             };
         }
 
-        let ai_assessment = self.ai.analyze(req).await;
+        let ai_assessment = self.ai.analyze_with_options(req, record_feedback).await;
         let ai_score = ai_assessment.score.clamp(0.0, 1.0);
         let rule_score = rule_eval.score;
 
@@ -141,6 +165,10 @@ impl InspectionEngine {
         } else {
             Decision::Allow
         };
+
+        if record_feedback {
+            self.ai.record_outcome(req, decision, combined_score);
+        }
 
         Verdict {
             request_id: req.request_id.clone(),
