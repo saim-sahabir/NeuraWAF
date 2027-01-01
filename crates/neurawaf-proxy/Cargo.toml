@@ -1,0 +1,21 @@
+[package]
+name = "neurawaf-proxy"
+description = "Async Axum reverse proxy, per-IP rate limiter, and control-plane endpoints for NeuraWAF"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+dashmap.workspace = true
+neurawaf-core.workspace = true
+neurawaf-engine.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

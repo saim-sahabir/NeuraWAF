@@ -1,0 +1,176 @@
+use std::fs;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("failed to read configuration file '{path}': {source}")]
+    Io {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("failed to parse TOML configuration: {0}")]
+    Toml(#[from] toml::de::Error),
+    #[error("invalid configuration: {0}")]
+    Validation(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct WafConfig {
+    pub server: ServerConfig,
+    pub policy: PolicyConfig,
+    pub ai: AiConfig,
+    pub rate_limit: RateLimitConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServerConfig {
+    pub listen_addr: String,
+    pub upstream_url: String,
+    pub max_body_bytes: usize,
+    pub upstream_timeout_secs: u64,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            listen_addr: "0.0.0.0:8080".to_string(),
+            upstream_url: "http://127.0.0.1:3000".to_string(),
+            max_body_bytes: 1024 * 1024, // 1 MiB
+            upstream_timeout_secs: 30,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WafMode {
+    #[default]
+    Block,
+    Monitor,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PolicyConfig {
+    pub mode: WafMode,
+    pub block_threshold: f32,
+    pub rule_weight: f32,
+    pub ai_weight: f32,
+}
+
+impl Default for PolicyConfig {
+    fn default() -> Self {
+        Self {
+            mode: WafMode::Block,
+            block_threshold: 0.65,
+            rule_weight: 0.65,
+            ai_weight: 0.35,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AiProvider {
+    #[default]
+    LocalStatistical,
+    OpenAiCompatible,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiConfig {
+    pub provider: AiProvider,
+    pub escalation_threshold: f32,
+    pub timeout_ms: u64,
+    pub endpoint: Option<String>,
+    pub model: Option<String>,
+    pub api_key_env: String,
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self {
+            provider: AiProvider::LocalStatistical,
+            escalation_threshold: 0.25,
+            timeout_ms: 2500,
+            endpoint: None,
+            model: None,
+            api_key_env: "NEURAWAF_AI_API_KEY".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RateLimitConfig {
+    pub enabled: bool,
+    pub requests_per_window: u32,
+    pub window_secs: u64,
+}
+
+impl Default for RateLimitConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            requests_per_window: 120,
+            window_secs: 60,
+        }
+    }
+}
+
+impl WafConfig {
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
+        let path_ref = path.as_ref();
+        let raw = fs::read_to_string(path_ref).map_err(|source| ConfigError::Io {
+            path: path_ref.display().to_string(),
+            source,
+        })?;
+        let config: Self = toml::from_str(&raw)?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if !(0.0..=1.0).contains(&self.policy.block_threshold) {
+            return Err(ConfigError::Validation(
+                "policy.block_threshold must be between 0.0 and 1.0".to_string(),
+            ));
+        }
+        if self.policy.rule_weight < 0.0 || self.policy.ai_weight < 0.0 {
+            return Err(ConfigError::Validation(
+                "policy weights must be non-negative".to_string(),
+            ));
+        }
+        if self.policy.rule_weight == 0.0 && self.policy.ai_weight == 0.0 {
+            return Err(ConfigError::Validation(
+                "at least one of policy.rule_weight or policy.ai_weight must be positive"
+                    .to_string(),
+            ));
+        }
+        if self.server.upstream_url.trim().is_empty() {
+            return Err(ConfigError::Validation(
+                "server.upstream_url cannot be empty".to_string(),
+            ));
+        }
+        if self.rate_limit.enabled && self.rate_limit.window_secs == 0 {
+            return Err(ConfigError::Validation(
+                "rate_limit.window_secs must be greater than 0".to_string(),
+            ));
+        }
+        if self.ai.provider == AiProvider::OpenAiCompatible
+            && self.ai.endpoint.as_deref().unwrap_or("").trim().is_empty()
+        {
+            return Err(ConfigError::Validation(
+                "ai.endpoint is required when ai.provider is openai_compatible".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
