@@ -87,3 +87,27 @@ min_score = 0.70
 cooldown_secs = 60
 # Also alert when an IP exceeds rate limits (429)
 alert_on_rate_limit = false
+
+# Optional multi-host virtual-host routing with per-site WAF policy overrides.
+# Exact hostnames take precedence over wildcard patterns (e.g. *.example.com).
+# Unmatched hosts fall back to [server].upstream_url and global [policy].
+#
+# [[sites]]
+# id = "SITE-API"
+# name = "Public API"
+# host = "api.example.com"
+# upstream_url = "http://127.0.0.1:4001"
+# mode = "block"
+# block_threshold = 0.55
+# preserve_host = true
+# enabled = true
+#
+# [[sites]]
+# id = "SITE-STAGING"
+# name = "Staging Apps"
+# host = "*.staging.example.com"
+# upstream_url = "http://127.0.0.1:4002"
+# mode = "monitor"
+# preserve_host = true
+# enabled = true
+

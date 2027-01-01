@@ -993,3 +993,218 @@ async fn nextgen_ai_prompt_injection_behavior_and_baseline() {
         "dry-run playground inspection must not mutate live baseline sample counts"
     );
 }
+
+async fn spawn_tagged_upstream(tag: &'static str) -> SocketAddr {
+    let app = Router::new().fallback(move |headers: axum::http::HeaderMap| async move {
+        let host = headers
+            .get(axum::http::header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let site = headers
+            .get("x-neurawaf-site")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        Json(json!({ "backend": tag, "seen_host": host, "seen_site": site }))
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    addr
+}
+
+#[tokio::test]
+async fn multi_host_routing_per_site_policies_and_persistence() {
+    let default_origin = spawn_tagged_upstream("default_origin").await;
+    let api_origin = spawn_tagged_upstream("api_origin").await;
+    let staging_origin = spawn_tagged_upstream("staging_origin").await;
+
+    let db_path = std::env::temp_dir().join(format!(
+        "neurawaf_sites_test_{}.db",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let db_path_str = db_path.to_string_lossy().into_owned();
+
+    let make_cfg = || {
+        let mut cfg = WafConfig::default();
+        cfg.server.upstream_url = format!("http://{default_origin}");
+        cfg.auth.enabled = false;
+        cfg.storage.enabled = true;
+        cfg.storage.path = db_path_str.clone();
+        cfg
+    };
+
+    let waf_1 = spawn_waf(make_cfg()).await;
+    let client = reqwest::Client::new();
+
+    // 1. Register exact site (strict block) and wildcard staging site (monitor override)
+    let api_site: Value = client
+        .post(format!("http://{waf_1}/__neurawaf/api/sites"))
+        .json(&json!({
+            "name": "Public API",
+            "host": "api.example.test",
+            "upstream_url": format!("http://{api_origin}"),
+            "mode": "block",
+            "block_threshold": 0.55,
+            "preserve_host": true,
+            "enabled": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let api_site_id = api_site["id"].as_str().unwrap().to_string();
+
+    let staging_resp = client
+        .post(format!("http://{waf_1}/__neurawaf/api/sites"))
+        .json(&json!({
+            "name": "Staging Apps",
+            "host": "*.staging.example.test",
+            "upstream_url": format!("http://{staging_origin}"),
+            "mode": "monitor",
+            "preserve_host": true,
+            "enabled": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(staging_resp.status(), reqwest::StatusCode::CREATED);
+
+    // 2. Host: api.example.test routes to api_origin, preserves Host, and blocks XSS
+    let api_ok = client
+        .get(format!("http://{waf_1}/v1/status"))
+        .header("host", "api.example.test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(api_ok.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        api_ok.headers().get("x-neurawaf-site").unwrap(),
+        "api.example.test"
+    );
+    let api_ok_json: Value = api_ok.json().await.unwrap();
+    assert_eq!(api_ok_json["backend"], "api_origin");
+    assert_eq!(api_ok_json["seen_host"], "api.example.test");
+
+    let api_xss = client
+        .get(format!(
+            "http://{waf_1}/v1/search?q=%3Cscript%3Ealert(1)%3C/script%3E"
+        ))
+        .header("host", "api.example.test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(api_xss.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(
+        api_xss.headers().get("x-neurawaf-site").unwrap(),
+        "api.example.test"
+    );
+
+    // 3. Host: beta.staging.example.test routes to staging_origin & applies Monitor override
+    let staging_xss = client
+        .get(format!(
+            "http://{waf_1}/preview?q=%3Cscript%3Ealert(1)%3C/script%3E"
+        ))
+        .header("host", "beta.staging.example.test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(staging_xss.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        staging_xss.headers().get("x-neurawaf-decision").unwrap(),
+        "monitor_flag"
+    );
+    assert_eq!(
+        staging_xss.headers().get("x-neurawaf-site").unwrap(),
+        "*.staging.example.test"
+    );
+    let staging_json: Value = staging_xss.json().await.unwrap();
+    assert_eq!(staging_json["backend"], "staging_origin");
+
+    // 4. Unmatched host falls back to default_origin
+    let fallback = client
+        .get(format!("http://{waf_1}/hello"))
+        .header("host", "unmatched.other.test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fallback.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        fallback.headers().get("x-neurawaf-site").unwrap(),
+        "default"
+    );
+    let fallback_json: Value = fallback.json().await.unwrap();
+    assert_eq!(fallback_json["backend"], "default_origin");
+
+    // 5. Dry-run inspector respects per-site host policy override
+    let dry_staging: Value = client
+        .post(format!("http://{waf_1}/__neurawaf/api/inspect"))
+        .json(&json!({
+            "method": "GET",
+            "host": "beta.staging.example.test",
+            "path": "/preview",
+            "query": "q=<script>alert(1)</script>"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dry_staging["decision"], "monitor_flag");
+
+    // 6. Prometheus exposes site gauges
+    let prom_text = client
+        .get(format!("http://{waf_1}/__neurawaf/prometheus"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(prom_text.contains("neurawaf_sites_total 2"));
+    assert!(prom_text.contains("neurawaf_sites_enabled 2"));
+
+    // 7. Disabling api.example.test falls back to default_origin & persists across restart
+    assert_eq!(
+        client
+            .patch(format!("http://{waf_1}/__neurawaf/api/sites/{api_site_id}"))
+            .json(&json!({ "enabled": false }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::OK
+    );
+
+    let waf_2 = spawn_waf(make_cfg()).await;
+    let after_restart_api = client
+        .get(format!("http://{waf_2}/v1/status"))
+        .header("host", "api.example.test")
+        .send()
+        .await
+        .unwrap();
+    let after_restart_json: Value = after_restart_api.json().await.unwrap();
+    assert_eq!(
+        after_restart_json["backend"], "default_origin",
+        "disabled site must remain disabled after SQLite restart"
+    );
+
+    let after_restart_staging = client
+        .get(format!("http://{waf_2}/v1/status"))
+        .header("host", "app.staging.example.test")
+        .send()
+        .await
+        .unwrap();
+    let after_restart_staging_json: Value = after_restart_staging.json().await.unwrap();
+    assert_eq!(after_restart_staging_json["backend"], "staging_origin");
+
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(format!("{db_path_str}-wal"));
+    let _ = std::fs::remove_file(format!("{db_path_str}-shm"));
+}
