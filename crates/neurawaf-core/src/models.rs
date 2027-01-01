@@ -16,6 +16,7 @@ pub enum ThreatCategory {
     ScannerProbe,
     StatisticalAnomaly,
     AiSemantic,
+    CustomRule,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,6 +26,41 @@ pub enum Decision {
     MonitorFlag,
     Block,
     RateLimited,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleTarget {
+    #[default]
+    Payload,
+    Path,
+    Query,
+    Body,
+    UserAgent,
+    Headers,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CustomRuleAction {
+    #[default]
+    Block,
+    Score,
+    Allow,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomRule {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub category: ThreatCategory,
+    pub target: RuleTarget,
+    pub pattern: String,
+    pub severity: f32,
+    pub action: CustomRuleAction,
+    pub enabled: bool,
+    pub created_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

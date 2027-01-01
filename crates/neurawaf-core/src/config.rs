@@ -25,6 +25,8 @@ pub struct WafConfig {
     pub policy: PolicyConfig,
     pub ai: AiConfig,
     pub rate_limit: RateLimitConfig,
+    pub auth: AuthConfig,
+    pub storage: StorageConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -125,6 +127,63 @@ impl Default for RateLimitConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AuthConfig {
+    /// Protects `/__neurawaf/metrics` and `/__neurawaf/api/*` endpoints.
+    pub enabled: bool,
+    /// Admin username for Web Control Panel login and HTTP Basic auth.
+    pub username: String,
+    /// Optional password directly in config (prefer `password_env` in production).
+    pub password: Option<String>,
+    /// Environment variable name holding the admin password.
+    pub password_env: String,
+    /// Optional static Bearer API token directly in config (prefer `api_token_env`).
+    pub api_token: Option<String>,
+    /// Environment variable name holding a static Bearer API token for automation.
+    pub api_token_env: String,
+    /// Session cookie lifetime in seconds.
+    pub session_ttl_secs: u64,
+    /// Set `Secure` attribute on session cookies (enable behind HTTPS/TLS).
+    pub secure_cookie: bool,
+}
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            username: "admin".to_string(),
+            password: None,
+            password_env: "NEURAWAF_ADMIN_PASSWORD".to_string(),
+            api_token: None,
+            api_token_env: "NEURAWAF_API_TOKEN".to_string(),
+            session_ttl_secs: 8 * 60 * 60, // 8 hours
+            secure_cookie: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StorageConfig {
+    /// Persist policy, IP lists, custom rules, and security events to SQLite.
+    pub enabled: bool,
+    /// SQLite database file path (or ":memory:" for ephemeral in-memory SQLite).
+    pub path: String,
+    /// Maximum number of historical security events retained in SQLite.
+    pub max_events: usize,
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            path: "neurawaf.db".to_string(),
+            max_events: 10_000,
+        }
+    }
+}
+
 impl WafConfig {
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let path_ref = path.as_ref();
@@ -169,6 +228,23 @@ impl WafConfig {
         {
             return Err(ConfigError::Validation(
                 "ai.endpoint is required when ai.provider is openai_compatible".to_string(),
+            ));
+        }
+        if self.auth.enabled {
+            if self.auth.username.trim().is_empty() {
+                return Err(ConfigError::Validation(
+                    "auth.username cannot be empty when auth.enabled is true".to_string(),
+                ));
+            }
+            if self.auth.session_ttl_secs == 0 {
+                return Err(ConfigError::Validation(
+                    "auth.session_ttl_secs must be greater than 0".to_string(),
+                ));
+            }
+        }
+        if self.storage.enabled && self.storage.path.trim().is_empty() {
+            return Err(ConfigError::Validation(
+                "storage.path cannot be empty when storage.enabled is true".to_string(),
             ));
         }
         Ok(())
