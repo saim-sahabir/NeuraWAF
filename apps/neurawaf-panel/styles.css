@@ -1344,6 +1344,27 @@ input[type="range"] {
   font-size: 12px;
 }
 
+/* AI Defense Intelligence View */
+.cap-status-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.ai-signal-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  max-width: 340px;
+}
+
+.action-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
 /* Responsive */
 @media (max-width: 1080px) {
   .kpi-grid {

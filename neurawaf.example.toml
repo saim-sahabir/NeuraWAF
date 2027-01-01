@@ -27,6 +27,12 @@ provider = "local_statistical"
 escalation_threshold = 0.25
 # Timeout in milliseconds for external LLM calls (falls back to local scorer on timeout)
 timeout_ms = 2500
+# Track per-IP rolling scan breadth, burst cadence, headless UAs, and cross-request offense memory
+behavioral_profiling = true
+# Learn per-endpoint streaming payload size & Shannon entropy baselines from clean traffic
+adaptive_baseline = true
+# Enable built-in OWASP LLM01 prompt-injection and jailbreak guardrail signatures
+prompt_injection_guard = true
 # Optional OpenAI-compatible endpoint (OpenAI, Ollama, vLLM, LiteLLM)
 # endpoint = "http://127.0.0.1:11434/v1/chat/completions"
 # model = "llama3.2"

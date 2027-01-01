@@ -16,6 +16,8 @@ pub enum ThreatCategory {
     ScannerProbe,
     StatisticalAnomaly,
     AiSemantic,
+    PromptInjection,
+    BehavioralBot,
     CustomRule,
 }
 

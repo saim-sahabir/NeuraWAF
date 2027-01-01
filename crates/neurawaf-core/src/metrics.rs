@@ -282,6 +282,8 @@ fn category_label(cat: ThreatCategory) -> &'static str {
         ThreatCategory::ScannerProbe => "scanner_probe",
         ThreatCategory::StatisticalAnomaly => "statistical_anomaly",
         ThreatCategory::AiSemantic => "ai_semantic",
+        ThreatCategory::PromptInjection => "prompt_injection",
+        ThreatCategory::BehavioralBot => "behavioral_bot",
         ThreatCategory::CustomRule => "custom_rule",
     }
 }
