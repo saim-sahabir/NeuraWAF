@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use axum::body::{to_bytes, Body};
@@ -11,12 +11,15 @@ use axum::response::IntoResponse;
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use chrono::Utc;
-use neurawaf_core::config::{AlertsConfig, PolicyConfig, SiteRoute, WafConfig, WafMode};
+use neurawaf_core::config::{
+    AlertsConfig, PolicyConfig, SecurityHeadersConfig, SiteRoute, WafConfig, WafMode,
+};
 use neurawaf_core::events::{EventLog, SecurityEvent};
 use neurawaf_core::metrics::{MetricsRegistry, PrometheusExtras};
 use neurawaf_core::models::{
     CustomRule, CustomRuleAction, Decision, InspectionRequest, RuleTarget, ThreatCategory,
 };
+use neurawaf_core::net::IpEntry;
 use neurawaf_engine::InspectionEngine;
 use neurawaf_rules::RuleError;
 use neurawaf_storage::Storage;
@@ -43,6 +46,8 @@ pub struct AppState {
     pub access_control: Arc<IpAccessControl>,
     pub auth: Arc<AuthManager>,
     pub alerts: Arc<AlertDispatcher>,
+    pub trusted_proxies: Arc<Vec<IpEntry>>,
+    pub security_headers: Arc<RwLock<SecurityHeadersConfig>>,
     pub storage: Option<Arc<Storage>>,
     pub metrics: Arc<MetricsRegistry>,
     pub events: Arc<EventLog>,
@@ -58,6 +63,13 @@ impl AppState {
         let access_control = IpAccessControl::new();
         let auth = AuthManager::from_config(&config.auth);
         let alerts = AlertDispatcher::new(config.alerts.clone());
+        let trusted_proxies: Vec<IpEntry> = config
+            .server
+            .trusted_proxies
+            .iter()
+            .filter_map(|raw| IpEntry::parse(raw).ok())
+            .collect();
+        let security_headers = RwLock::new(config.security_headers.clone());
         let events = EventLog::new(DEFAULT_EVENT_LOG_CAPACITY);
 
         let storage = if config.storage.enabled {
@@ -71,12 +83,20 @@ impl AppState {
                 let _ = alerts.update_config(saved_alerts);
             }
 
-            let saved_ips = store.load_ip_lists()?;
-            for ip in saved_ips.allowlist {
-                access_control.add_allowed(ip);
+            if let Some(saved_headers) = store.load_security_headers_config()? {
+                if saved_headers.validate().is_ok() {
+                    if let Ok(mut guard) = security_headers.write() {
+                        *guard = saved_headers;
+                    }
+                }
             }
-            for ip in saved_ips.blocklist {
-                access_control.add_blocked(ip);
+
+            let saved_ips = store.load_ip_lists()?;
+            for entry in saved_ips.allowlist {
+                access_control.add_allowed(entry);
+            }
+            for entry in saved_ips.blocklist {
+                access_control.add_blocked(entry);
             }
 
             let saved_rules = store.list_custom_rules()?;
@@ -125,6 +145,8 @@ impl AppState {
             access_control: Arc::new(access_control),
             auth: Arc::new(auth),
             alerts: Arc::new(alerts),
+            trusted_proxies: Arc::new(trusted_proxies),
+            security_headers: Arc::new(security_headers),
             storage,
             metrics: Arc::new(MetricsRegistry::new()),
             events: Arc::new(events),
@@ -142,6 +164,13 @@ impl AppState {
             .notify_if_needed(event.clone(), Arc::clone(&self.metrics));
         self.events.push(event);
     }
+
+    fn security_headers_snapshot(&self) -> SecurityHeadersConfig {
+        self.security_headers
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -156,6 +185,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/__neurawaf/api/policy",
             get(get_policy_handler).put(update_policy_handler),
+        )
+        .route(
+            "/__neurawaf/api/security-headers",
+            get(get_security_headers_handler).put(update_security_headers_handler),
         )
         .route(
             "/__neurawaf/api/ip-lists",
@@ -266,7 +299,7 @@ struct LoginRequest {
 }
 
 async fn auth_login_handler(State(state): State<AppState>, req: Request) -> Response<Body> {
-    let client_ip = extract_client_ip(&req);
+    let client_ip = extract_client_ip(&req, &state.trusted_proxies);
     let body_bytes = match to_bytes(req.into_body(), 8 * 1024).await {
         Ok(b) => b,
         Err(_) => {
@@ -364,11 +397,13 @@ async fn overview_handler(State(state): State<AppState>) -> impl IntoResponse {
             "upstream": state.config.server.upstream_url,
             "auth_enabled": state.auth.is_enabled(),
             "tls_enabled": state.config.tls.enabled,
+            "trusted_proxies": state.trusted_proxies.as_ref(),
         },
         "storage": storage_info,
         "metrics": state.metrics.snapshot(),
         "events": state.events.list(100, None),
         "policy": state.engine.policy(),
+        "security_headers": state.security_headers_snapshot(),
         "alerts": state.alerts.config(),
         "rate_limit": state.config.rate_limit,
         "ip_lists": state.access_control.snapshot(),
@@ -512,6 +547,57 @@ async fn update_policy_handler(
     }
 }
 
+async fn get_security_headers_handler(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.security_headers_snapshot())
+}
+
+async fn update_security_headers_handler(
+    State(state): State<AppState>,
+    Json(mut next_headers): Json<SecurityHeadersConfig>,
+) -> Response<Body> {
+    // Normalize empty string fields to None so clearing an input disables that header cleanly.
+    normalize_optional_header(&mut next_headers.x_content_type_options);
+    normalize_optional_header(&mut next_headers.x_frame_options);
+    normalize_optional_header(&mut next_headers.referrer_policy);
+    normalize_optional_header(&mut next_headers.hsts);
+    normalize_optional_header(&mut next_headers.content_security_policy);
+    normalize_optional_header(&mut next_headers.permissions_policy);
+
+    if let Err(err) = next_headers.validate() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response();
+    }
+
+    if let Ok(mut guard) = state.security_headers.write() {
+        *guard = next_headers.clone();
+    }
+    if let Some(store) = &state.storage {
+        if let Err(err) = store.save_security_headers_config(&next_headers) {
+            warn!(error = %err, "Failed persisting security headers config to SQLite");
+        }
+    }
+    info!(
+        enabled = next_headers.enabled,
+        strip_server_headers = next_headers.strip_server_headers,
+        "Updated security response headers configuration"
+    );
+    (StatusCode::OK, Json(next_headers)).into_response()
+}
+
+fn normalize_optional_header(opt: &mut Option<String>) {
+    if let Some(val) = opt {
+        let trimmed = val.trim();
+        if trimmed.is_empty() {
+            *opt = None;
+        } else {
+            *val = trimmed.to_string();
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum IpListKind {
@@ -521,7 +607,7 @@ enum IpListKind {
 
 #[derive(Debug, Deserialize)]
 struct IpListMutation {
-    ip: IpAddr,
+    ip: IpEntry,
     list: IpListKind,
 }
 
@@ -888,7 +974,7 @@ async fn dry_run_inspect_handler(
 }
 
 async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response<Body> {
-    let client_ip = extract_client_ip(&req);
+    let client_ip = extract_client_ip(&req, &state.trusted_proxies);
     let request_host = extract_request_host(&req);
     let resolved = state.sites.resolve(request_host.as_deref());
     let site_label = resolved.site_label().to_string();
@@ -1172,15 +1258,29 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response<
         .body(Body::from(resp_bytes))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
 
+    let sec_headers = state.security_headers_snapshot();
+
     for (name, value) in &upstream_headers {
-        if !is_hop_by_hop(name.as_str()) {
-            if let (Ok(h_name), Ok(h_val)) = (
-                HeaderName::from_bytes(name.as_str().as_bytes()),
-                HeaderValue::from_bytes(value.as_bytes()),
-            ) {
-                response.headers_mut().append(h_name, h_val);
-            }
+        let lower = name.as_str().to_ascii_lowercase();
+        if is_hop_by_hop(&lower) {
+            continue;
         }
+        if sec_headers.enabled
+            && sec_headers.strip_server_headers
+            && matches!(lower.as_str(), "server" | "x-powered-by")
+        {
+            continue;
+        }
+        if let (Ok(h_name), Ok(h_val)) = (
+            HeaderName::from_bytes(name.as_str().as_bytes()),
+            HeaderValue::from_bytes(value.as_bytes()),
+        ) {
+            response.headers_mut().append(h_name, h_val);
+        }
+    }
+
+    if sec_headers.enabled {
+        apply_security_headers(response.headers_mut(), &sec_headers);
     }
 
     attach_waf_headers(
@@ -1190,6 +1290,28 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response<
         &site_label,
     );
     response
+}
+
+fn apply_security_headers(headers: &mut axum::http::HeaderMap, cfg: &SecurityHeadersConfig) {
+    let pairs: [(&'static str, &Option<String>); 6] = [
+        ("x-content-type-options", &cfg.x_content_type_options),
+        ("x-frame-options", &cfg.x_frame_options),
+        ("referrer-policy", &cfg.referrer_policy),
+        ("strict-transport-security", &cfg.hsts),
+        ("content-security-policy", &cfg.content_security_policy),
+        ("permissions-policy", &cfg.permissions_policy),
+    ];
+
+    for (name, val_opt) in pairs {
+        if let Some(raw) = val_opt {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                if let Ok(h_val) = HeaderValue::from_str(trimmed) {
+                    headers.insert(HeaderName::from_static(name), h_val);
+                }
+            }
+        }
+    }
 }
 
 fn extract_request_host(req: &Request) -> Option<String> {
@@ -1206,24 +1328,56 @@ fn extract_request_host(req: &Request) -> Option<String> {
     req.uri().host().map(ToString::to_string)
 }
 
-fn extract_client_ip(req: &Request) -> IpAddr {
-    if let Some(xff) = req
+/// Resolves the true client IP address with anti-spoofing trusted-proxy validation.
+///
+/// Only trusts `X-Forwarded-For` when the direct TCP peer belongs to `trusted_proxies`.
+/// When trusted, walks the XFF chain right-to-left skipping trusted proxy hops and returns
+/// the first untrusted client IP, preventing spoofed leftmost XFF entries from bypassing controls.
+fn extract_client_ip(req: &Request, trusted_proxies: &[IpEntry]) -> IpAddr {
+    let peer_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| addr.ip())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+    let xff_raw = req
         .headers()
         .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-    {
-        if let Some(first) = xff.split(',').next().map(str::trim) {
-            if let Ok(ip) = first.parse::<IpAddr>() {
-                return ip;
-            }
+        .and_then(|v| v.to_str().ok());
+
+    resolve_client_ip(peer_ip, xff_raw, trusted_proxies)
+}
+
+fn resolve_client_ip(
+    peer_ip: IpAddr,
+    xff_raw: Option<&str>,
+    trusted_proxies: &[IpEntry],
+) -> IpAddr {
+    let peer_is_trusted = trusted_proxies.iter().any(|net| net.contains(peer_ip));
+    if !peer_is_trusted {
+        return peer_ip;
+    }
+
+    let Some(xff) = xff_raw else {
+        return peer_ip;
+    };
+
+    let hops: Vec<IpAddr> = xff
+        .split(',')
+        .filter_map(|part| part.trim().parse::<IpAddr>().ok())
+        .collect();
+
+    if hops.is_empty() {
+        return peer_ip;
+    }
+
+    for &ip in hops.iter().rev() {
+        if !trusted_proxies.iter().any(|net| net.contains(ip)) {
+            return ip;
         }
     }
 
-    if let Some(ConnectInfo(addr)) = req.extensions().get::<ConnectInfo<SocketAddr>>() {
-        return addr.ip();
-    }
-
-    IpAddr::V4(Ipv4Addr::LOCALHOST)
+    hops[0]
 }
 
 fn attach_waf_headers(
@@ -1256,4 +1410,38 @@ fn is_hop_by_hop(name: &str) -> bool {
             | "upgrade"
             | "content-length"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_client_ip_preventing_xff_spoofing() {
+        let trusted = vec![
+            IpEntry::parse("127.0.0.1/32").unwrap(),
+            IpEntry::parse("10.0.0.0/8").unwrap(),
+        ];
+
+        // Untrusted direct internet peer cannot spoof X-Forwarded-For
+        let direct_attacker: IpAddr = "198.51.100.77".parse().unwrap();
+        assert_eq!(
+            resolve_client_ip(direct_attacker, Some("1.2.3.4"), &trusted),
+            direct_attacker
+        );
+
+        // Empty trusted_proxies ignores XFF even on loopback
+        assert_eq!(
+            resolve_client_ip(IpAddr::V4(Ipv4Addr::LOCALHOST), Some("203.0.113.5"), &[]),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+
+        // Multi-hop chain: attacker spoofed 1.2.3.4, real client is 203.0.113.55,
+        // internal LB is 10.1.2.3 -> right-to-left resolves 203.0.113.55
+        let lb_peer: IpAddr = "10.0.0.5".parse().unwrap();
+        assert_eq!(
+            resolve_client_ip(lb_peer, Some("1.2.3.4, 203.0.113.55, 10.1.2.3"), &trusted),
+            "203.0.113.55".parse::<IpAddr>().unwrap()
+        );
+    }
 }

@@ -63,6 +63,10 @@ Client Request
   - **Sites & Upstreams**: Manage multi-host virtual-host routes (`api.example.com`, `*.staging.example.com`) with dedicated upstream backends and per-site policy overrides persisted to SQLite.
   - **Policy & Access**: Live runtime tuning of enforcement mode (`block` / `monitor`), block threshold, rule/AI fusion weights, webhook alerts, and IP blocklist/allowlist management with zero restarts.
   - **Threat Playground**: Interactive dry-run request workbench (isolated from live behavioral/baseline memory) with OWASP, obfuscation, and LLM Prompt Injection presets plus optional Host override testing.
+- **Edge Hardening (CIDR Subnets, Anti-Spoofing & Security Headers)**:
+  - **IPv4/IPv6 CIDR Access Control**: Blocklist and allowlist support both single IPs and CIDR subnets (`198.51.100.0/24`, `2001:db8::/32`) with blocklist precedence and SQLite persistence.
+  - **Trusted Proxy Validation (`server.trusted_proxies`)**: Prevents `X-Forwarded-For` IP spoofing by only trusting forwarded chains from configured proxy CIDRs using right-to-left hop resolution.
+  - **Automatic Security Response Headers**: Live-configurable `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `HSTS`, `Content-Security-Policy`, and `Permissions-Policy`, plus automatic stripping of upstream `Server` and `X-Powered-By` headers.
 - **Control Plane Authentication (Secure by Default)**:
   - Protects `/__neurawaf/metrics` and all `/__neurawaf/api/*` endpoints using constant-time credential verification (`subtle`).
   - Supports **Session Cookies** (UI login), **Bearer API Tokens** (`NEURAWAF_API_TOKEN` for automation/CI), and **HTTP Basic Auth**.
@@ -89,9 +93,10 @@ Client Request
 | `/__neurawaf/api/ai-intel` | `GET` | Protected | Inspect behavioral IP risk profiles and learned endpoint baselines |
 | `/__neurawaf/api/ai-intel/ip/{ip}` | `DELETE` | Protected | Reset behavioral risk memory for a specific client IP |
 | `/__neurawaf/api/policy` | `GET`, `PUT` | Protected | Inspect or update enforcement mode, threshold, and weights live |
+| `/__neurawaf/api/security-headers` | `GET`, `PUT` | Protected | Inspect or update automatic Security Response Headers live |
 | `/__neurawaf/api/alerts` | `GET`, `PUT` | Protected | Inspect or update webhook alerting (Slack, Discord, Generic JSON) |
 | `/__neurawaf/api/alerts/test` | `POST` | Protected | Send a synchronous test webhook alert to verify delivery |
-| `/__neurawaf/api/ip-lists` | `GET`, `POST`, `DELETE` | Protected | Manage runtime IP blocklist and allowlist |
+| `/__neurawaf/api/ip-lists` | `GET`, `POST`, `DELETE` | Protected | Manage runtime IP and CIDR blocklist/allowlist entries |
 | `/__neurawaf/api/inspect` | `POST` | Protected | Dry-run payload inspection through the live hybrid engine |
 
 ## Production Operations

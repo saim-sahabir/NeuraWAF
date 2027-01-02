@@ -4,11 +4,14 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use neurawaf_core::config::{AlertFormat, AlertsConfig, PolicyConfig, SiteRoute, WafMode};
+use neurawaf_core::config::{
+    AlertFormat, AlertsConfig, PolicyConfig, SecurityHeadersConfig, SiteRoute, WafMode,
+};
 use neurawaf_core::events::SecurityEvent;
 use neurawaf_core::models::{
     CustomRule, CustomRuleAction, Decision, RuleTarget, ThreatCategory, ThreatFinding,
 };
+use neurawaf_core::net::IpEntry;
 use rusqlite::{params, Connection, OptionalExtension};
 use thiserror::Error;
 
@@ -26,8 +29,8 @@ pub enum StorageError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredIpLists {
-    pub blocklist: Vec<IpAddr>,
-    pub allowlist: Vec<IpAddr>,
+    pub blocklist: Vec<IpEntry>,
+    pub allowlist: Vec<IpEntry>,
 }
 
 /// Thread-safe SQLite persistence store for NeuraWAF runtime state and event history.
@@ -154,6 +157,12 @@ impl Storage {
                 block_threshold REAL,
                 preserve_host INTEGER NOT NULL,
                 enabled INTEGER NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS security_headers_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                config_json TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
             ",
@@ -284,10 +293,10 @@ impl Storage {
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         for row in rows {
             let (ip_str, kind) = row?;
-            if let Ok(ip) = ip_str.parse::<IpAddr>() {
+            if let Ok(entry) = IpEntry::parse(&ip_str) {
                 match kind.as_str() {
-                    "blocklist" => blocklist.push(ip),
-                    "allowlist" => allowlist.push(ip),
+                    "blocklist" => blocklist.push(entry),
+                    "allowlist" => allowlist.push(entry),
                     _ => {}
                 }
             }
@@ -298,7 +307,12 @@ impl Storage {
         })
     }
 
-    pub fn upsert_ip(&self, ip: IpAddr, list_kind: &str) -> Result<(), StorageError> {
+    pub fn upsert_ip(
+        &self,
+        entry: impl Into<IpEntry>,
+        list_kind: &str,
+    ) -> Result<(), StorageError> {
+        let entry = entry.into();
         let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
         conn.execute(
             "INSERT INTO ip_lists (ip, list_kind, created_at)
@@ -306,16 +320,21 @@ impl Storage {
              ON CONFLICT(ip) DO UPDATE SET
                list_kind = excluded.list_kind,
                created_at = excluded.created_at",
-            params![ip.to_string(), list_kind, Utc::now().to_rfc3339()],
+            params![entry.to_string(), list_kind, Utc::now().to_rfc3339()],
         )?;
         Ok(())
     }
 
-    pub fn delete_ip(&self, ip: IpAddr, list_kind: &str) -> Result<(), StorageError> {
+    pub fn delete_ip(
+        &self,
+        entry: impl Into<IpEntry>,
+        list_kind: &str,
+    ) -> Result<(), StorageError> {
+        let entry = entry.into();
         let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
         conn.execute(
             "DELETE FROM ip_lists WHERE ip = ?1 AND list_kind = ?2",
-            params![ip.to_string(), list_kind],
+            params![entry.to_string(), list_kind],
         )?;
         Ok(())
     }
@@ -579,6 +598,40 @@ impl Storage {
         let affected = conn.execute("DELETE FROM sites WHERE id = ?1", params![id])?;
         Ok(affected > 0)
     }
+
+    pub fn load_security_headers_config(
+        &self,
+    ) -> Result<Option<SecurityHeadersConfig>, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT config_json FROM security_headers_config WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(json_str) => Ok(Some(serde_json::from_str(&json_str)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn save_security_headers_config(
+        &self,
+        cfg: &SecurityHeadersConfig,
+    ) -> Result<(), StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let json_str = serde_json::to_string(cfg)?;
+        conn.execute(
+            "INSERT INTO security_headers_config (id, config_json, updated_at)
+             VALUES (1, ?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET
+               config_json = excluded.config_json,
+               updated_at = excluded.updated_at",
+            params![json_str, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
 }
 
 fn enum_snake_str<T: serde::Serialize>(val: &T) -> Result<String, StorageError> {
@@ -609,12 +662,29 @@ mod tests {
         assert_eq!(loaded_pol.mode, WafMode::Monitor);
         assert!((loaded_pol.block_threshold - 0.72).abs() < 0.001);
 
-        // IP lists
+        // IP lists (single IP + CIDR subnet)
         let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 12));
+        let cidr = IpEntry::parse("198.51.100.0/24").unwrap();
         store.upsert_ip(ip, "blocklist").unwrap();
-        assert_eq!(store.load_ip_lists().unwrap().blocklist, vec![ip]);
+        store.upsert_ip(cidr, "blocklist").unwrap();
+        let loaded_ips = store.load_ip_lists().unwrap();
+        assert!(loaded_ips.blocklist.contains(&IpEntry::from_ip(ip)));
+        assert!(loaded_ips.blocklist.contains(&cidr));
         store.delete_ip(ip, "blocklist").unwrap();
+        store.delete_ip(cidr, "blocklist").unwrap();
         assert!(store.load_ip_lists().unwrap().blocklist.is_empty());
+
+        // Security response headers
+        let sh = SecurityHeadersConfig {
+            content_security_policy: Some("default-src 'self'".to_string()),
+            ..SecurityHeadersConfig::default()
+        };
+        store.save_security_headers_config(&sh).unwrap();
+        let loaded_sh = store.load_security_headers_config().unwrap().unwrap();
+        assert_eq!(
+            loaded_sh.content_security_policy.as_deref(),
+            Some("default-src 'self'")
+        );
 
         // Custom rules
         let rule = CustomRule {

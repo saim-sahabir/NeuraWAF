@@ -123,6 +123,7 @@
     refreshTimer: null,
     policyDirty: false,
     alertsDirty: false,
+    secHeadersDirty: false,
     authEnabled: true,
     authenticated: false,
     username: null,
@@ -302,6 +303,12 @@
     $("profile-transport").textContent = health.tls_enabled
       ? "HTTPS (rustls) · /__neurawaf/prometheus"
       : "HTTP · /__neurawaf/prometheus";
+
+    const trusted = Array.isArray(health.trusted_proxies) ? health.trusted_proxies : [];
+    const tpEl = $("profile-trusted-proxies");
+    if (tpEl) {
+      tpEl.textContent = trusted.length > 0 ? trusted.join(", ") : "None (direct peer IP only)";
+    }
   }
 
   function renderMetrics(metrics) {
@@ -952,6 +959,19 @@
     });
   }
 
+  function syncSecurityHeadersForm(sh) {
+    if (!sh) return;
+    $("sh-enabled").checked = Boolean(sh.enabled);
+    $("sh-strip-server").checked = Boolean(sh.strip_server_headers);
+    $("sh-xfo").value = sh.x_frame_options || "";
+    $("sh-xcto").value = sh.x_content_type_options || "";
+    $("sh-referrer").value = sh.referrer_policy || "";
+    $("sh-hsts").value = sh.hsts || "";
+    $("sh-csp").value = sh.content_security_policy || "";
+    $("sh-permissions").value = sh.permissions_policy || "";
+    state.secHeadersDirty = false;
+  }
+
   function syncAlertsForm(alerts) {
     if (!alerts) return;
     $("alerts-enabled").checked = Boolean(alerts.enabled);
@@ -992,6 +1012,9 @@
       renderAiIntel(snapshot.ai_intel);
       if (forcePolicySync || !state.policyDirty) {
         syncPolicyForm(policyPayload.policy);
+      }
+      if (forcePolicySync || !state.secHeadersDirty) {
+        syncSecurityHeadersForm(snapshot.security_headers);
       }
       if (forcePolicySync || !state.alertsDirty) {
         syncAlertsForm(snapshot.alerts);
@@ -1219,6 +1242,50 @@
         $("rule-description").value = "";
         showToast(`Created custom rule ${created.id}`);
         refreshAll(false);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+
+    // Security Response Headers form
+    [
+      "sh-enabled",
+      "sh-strip-server",
+      "sh-xfo",
+      "sh-xcto",
+      "sh-referrer",
+      "sh-hsts",
+      "sh-csp",
+      "sh-permissions",
+    ].forEach((id) => {
+      $(id).addEventListener("change", () => {
+        state.secHeadersDirty = true;
+      });
+    });
+
+    $("sec-headers-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const optStr = (id) => {
+        const v = $(id).value.trim();
+        return v ? v : null;
+      };
+      const payload = {
+        enabled: $("sh-enabled").checked,
+        strip_server_headers: $("sh-strip-server").checked,
+        x_frame_options: optStr("sh-xfo"),
+        x_content_type_options: optStr("sh-xcto"),
+        referrer_policy: optStr("sh-referrer"),
+        hsts: optStr("sh-hsts"),
+        content_security_policy: optStr("sh-csp"),
+        permissions_policy: optStr("sh-permissions"),
+      };
+      try {
+        const updated = await apiFetch("/__neurawaf/api/security-headers", {
+          method: "PUT",
+          body: JSON.stringify(payload),
+        });
+        syncSecurityHeadersForm(updated);
+        showToast("Security response headers saved");
       } catch (err) {
         showToast(err.message, true);
       }

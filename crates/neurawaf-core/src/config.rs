@@ -4,6 +4,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::net::IpEntry;
+
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("failed to read configuration file '{path}': {source}")]
@@ -29,6 +31,7 @@ pub struct WafConfig {
     pub storage: StorageConfig,
     pub tls: TlsConfig,
     pub alerts: AlertsConfig,
+    pub security_headers: SecurityHeadersConfig,
     /// Optional multi-host virtual-host routing rules with per-site WAF policy overrides.
     pub sites: Vec<SiteRoute>,
 }
@@ -40,6 +43,9 @@ pub struct ServerConfig {
     pub upstream_url: String,
     pub max_body_bytes: usize,
     pub upstream_timeout_secs: u64,
+    /// Trusted upstream proxy IPs/CIDRs permitted to supply `X-Forwarded-For` headers.
+    /// Connections from untrusted peers ignore `X-Forwarded-For` to prevent IP spoofing.
+    pub trusted_proxies: Vec<String>,
 }
 
 impl Default for ServerConfig {
@@ -49,6 +55,7 @@ impl Default for ServerConfig {
             upstream_url: "http://127.0.0.1:3000".to_string(),
             max_body_bytes: 1024 * 1024, // 1 MiB
             upstream_timeout_secs: 30,
+            trusted_proxies: vec!["127.0.0.1/32".to_string(), "::1/128".to_string()],
         }
     }
 }
@@ -385,6 +392,64 @@ pub fn normalize_host(raw: &str) -> String {
     without_port.trim_end_matches('.').to_ascii_lowercase()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecurityHeadersConfig {
+    /// Inject security hardening headers on proxied HTTP responses.
+    pub enabled: bool,
+    /// X-Content-Type-Options header value (e.g. `"nosniff"`).
+    pub x_content_type_options: Option<String>,
+    /// X-Frame-Options header value (e.g. `"DENY"` or `"SAMEORIGIN"`).
+    pub x_frame_options: Option<String>,
+    /// Referrer-Policy header value (e.g. `"strict-origin-when-cross-origin"`).
+    pub referrer_policy: Option<String>,
+    /// Strict-Transport-Security header value (e.g. `"max-age=31536000; includeSubDomains"`).
+    pub hsts: Option<String>,
+    /// Optional Content-Security-Policy header value.
+    pub content_security_policy: Option<String>,
+    /// Optional Permissions-Policy header value.
+    pub permissions_policy: Option<String>,
+    /// Remove upstream fingerprinting headers (`Server`, `X-Powered-By`).
+    pub strip_server_headers: bool,
+}
+
+impl Default for SecurityHeadersConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            x_content_type_options: Some("nosniff".to_string()),
+            x_frame_options: Some("DENY".to_string()),
+            referrer_policy: Some("strict-origin-when-cross-origin".to_string()),
+            hsts: Some("max-age=31536000; includeSubDomains".to_string()),
+            content_security_policy: None,
+            permissions_policy: Some("geolocation=(), microphone=(), camera=()".to_string()),
+            strip_server_headers: true,
+        }
+    }
+}
+
+impl SecurityHeadersConfig {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        for (name, val_opt) in [
+            ("x_content_type_options", &self.x_content_type_options),
+            ("x_frame_options", &self.x_frame_options),
+            ("referrer_policy", &self.referrer_policy),
+            ("hsts", &self.hsts),
+            ("content_security_policy", &self.content_security_policy),
+            ("permissions_policy", &self.permissions_policy),
+        ] {
+            if let Some(val) = val_opt {
+                if val.contains('\r') || val.contains('\n') || val.contains('\0') {
+                    return Err(ConfigError::Validation(format!(
+                        "security_headers.{name} cannot contain CR, LF, or NUL characters"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl WafConfig {
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let path_ref = path.as_ref();
@@ -418,6 +483,11 @@ impl WafConfig {
             return Err(ConfigError::Validation(
                 "server.upstream_url cannot be empty".to_string(),
             ));
+        }
+        for raw_proxy in &self.server.trusted_proxies {
+            IpEntry::parse(raw_proxy).map_err(|err| {
+                ConfigError::Validation(format!("invalid server.trusted_proxies entry: {err}"))
+            })?;
         }
         if self.rate_limit.enabled && self.rate_limit.window_secs == 0 {
             return Err(ConfigError::Validation(
@@ -472,6 +542,7 @@ impl WafConfig {
                 "alerts.min_score must be between 0.0 and 1.0".to_string(),
             ));
         }
+        self.security_headers.validate()?;
         for site in &self.sites {
             site.validate()?;
         }

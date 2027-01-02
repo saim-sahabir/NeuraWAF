@@ -1208,3 +1208,214 @@ async fn multi_host_routing_per_site_policies_and_persistence() {
     let _ = std::fs::remove_file(format!("{db_path_str}-wal"));
     let _ = std::fs::remove_file(format!("{db_path_str}-shm"));
 }
+
+#[tokio::test]
+async fn cidr_subnets_trusted_proxies_and_security_headers() {
+    // Upstream that emits leaky Server / X-Powered-By headers
+    let leaky_app = Router::new().fallback(|| async {
+        (
+            [
+                ("server", "LegacyApache/2.2.15"),
+                ("x-powered-by", "PHP/5.6.40"),
+            ],
+            Json(json!({ "ok": true })),
+        )
+    });
+    let leaky_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let leaky_addr = leaky_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(leaky_listener, leaky_app).await.unwrap();
+    });
+
+    let db_path = std::env::temp_dir().join(format!(
+        "neurawaf_hardening_test_{}.db",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let db_path_str = db_path.to_string_lossy().into_owned();
+
+    let make_cfg = |trusted: Vec<String>| {
+        let mut cfg = WafConfig::default();
+        cfg.server.upstream_url = format!("http://{leaky_addr}");
+        cfg.server.trusted_proxies = trusted;
+        cfg.auth.enabled = false;
+        cfg.storage.enabled = true;
+        cfg.storage.path = db_path_str.clone();
+        cfg
+    };
+
+    let waf_1 = spawn_waf(make_cfg(vec![
+        "127.0.0.1/32".to_string(),
+        "::1/128".to_string(),
+    ]))
+    .await;
+    let client = reqwest::Client::new();
+
+    // 1. Default security headers are injected and leaky upstream headers are stripped
+    let resp = client
+        .get(format!("http://{waf_1}/api/hello"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        resp.headers().get("x-content-type-options").unwrap(),
+        "nosniff"
+    );
+    assert_eq!(resp.headers().get("x-frame-options").unwrap(), "DENY");
+    assert!(resp.headers().contains_key("strict-transport-security"));
+    assert!(resp.headers().contains_key("referrer-policy"));
+    assert!(resp.headers().get("server").is_none());
+    assert!(resp.headers().get("x-powered-by").is_none());
+
+    // 2. Live update Security Response Headers via API (including custom CSP)
+    let update_sh = client
+        .put(format!("http://{waf_1}/__neurawaf/api/security-headers"))
+        .json(&json!({
+            "enabled": true,
+            "x_content_type_options": "nosniff",
+            "x_frame_options": "SAMEORIGIN",
+            "referrer_policy": "no-referrer",
+            "hsts": "max-age=63072000; includeSubDomains; preload",
+            "content_security_policy": "default-src 'self'",
+            "permissions_policy": null,
+            "strip_server_headers": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(update_sh.status(), reqwest::StatusCode::OK);
+
+    let after_sh = client
+        .get(format!("http://{waf_1}/api/hello"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        after_sh.headers().get("x-frame-options").unwrap(),
+        "SAMEORIGIN"
+    );
+    assert_eq!(
+        after_sh.headers().get("content-security-policy").unwrap(),
+        "default-src 'self'"
+    );
+    assert!(after_sh.headers().get("permissions-policy").is_none());
+
+    // 3. IPv4 & IPv6 CIDR blocklist rules enforce subnet matching
+    assert_eq!(
+        client
+            .post(format!("http://{waf_1}/__neurawaf/api/ip-lists"))
+            .json(&json!({ "ip": "198.51.100.42/24", "list": "blocklist" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .post(format!("http://{waf_1}/__neurawaf/api/ip-lists"))
+            .json(&json!({ "ip": "2001:db8:cafe::/48", "list": "blocklist" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::OK
+    );
+
+    assert_eq!(
+        client
+            .get(format!("http://{waf_1}/api/hello"))
+            .header("x-forwarded-for", "198.51.100.99")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .get(format!("http://{waf_1}/api/hello"))
+            .header("x-forwarded-for", "198.51.101.99")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .get(format!("http://{waf_1}/api/hello"))
+            .header("x-forwarded-for", "2001:db8:cafe:1234::7")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::FORBIDDEN
+    );
+
+    // 4. Restart with same SQLite DB verifies CIDR rules & security headers persisted
+    let waf_2 = spawn_waf(make_cfg(vec![
+        "127.0.0.1/32".to_string(),
+        "::1/128".to_string(),
+    ]))
+    .await;
+    let persisted_resp = client
+        .get(format!("http://{waf_2}/api/hello"))
+        .header("x-forwarded-for", "198.51.101.5")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(persisted_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        persisted_resp
+            .headers()
+            .get("content-security-policy")
+            .unwrap(),
+        "default-src 'self'"
+    );
+    assert_eq!(
+        client
+            .get(format!("http://{waf_2}/api/hello"))
+            .header("x-forwarded-for", "198.51.100.5")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::FORBIDDEN
+    );
+
+    // 5. Anti-spoofing: with trusted_proxies = [], untrusted peers cannot spoof X-Forwarded-For
+    let mut direct_cfg = WafConfig::default();
+    direct_cfg.server.upstream_url = format!("http://{leaky_addr}");
+    direct_cfg.server.trusted_proxies = vec![];
+    direct_cfg.auth.enabled = false;
+    direct_cfg.storage.path = ":memory:".to_string();
+    let waf_direct = spawn_waf(direct_cfg).await;
+
+    // Block actual peer IP (127.0.0.1) — attacker tries spoofing XFF: 8.8.8.8 to bypass it
+    assert_eq!(
+        client
+            .post(format!("http://{waf_direct}/__neurawaf/api/ip-lists"))
+            .json(&json!({ "ip": "127.0.0.1", "list": "blocklist" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::OK
+    );
+    let spoof_attempt = client
+        .get(format!("http://{waf_direct}/api/hello"))
+        .header("x-forwarded-for", "8.8.8.8")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        spoof_attempt.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "spoofed X-Forwarded-For from untrusted peer must not bypass IP blocklist"
+    );
+
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(format!("{db_path_str}-wal"));
+    let _ = std::fs::remove_file(format!("{db_path_str}-shm"));
+}
