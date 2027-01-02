@@ -124,6 +124,7 @@
     policyDirty: false,
     alertsDirty: false,
     secHeadersDirty: false,
+    challengeDirty: false,
     authEnabled: true,
     authenticated: false,
     username: null,
@@ -181,6 +182,7 @@
     const map = {
       allow: { label: "Allow", cls: "badge badge-allow" },
       block: { label: "Blocked", cls: "badge badge-block" },
+      challenged: { label: "Challenged", cls: "badge badge-challenged" },
       monitor_flag: { label: "Monitor", cls: "badge badge-monitor" },
       rate_limited: { label: "Rate Limit", cls: "badge badge-ratelimit" },
     };
@@ -316,6 +318,7 @@
     const blocked = Number(metrics.blocked_requests || 0);
     const allowed = Number(metrics.allowed_requests || 0);
     const monitored = Number(metrics.monitored_flags || 0);
+    const challenged = Number(metrics.challenged_requests || 0);
     const rateLimited = Number(metrics.rate_limited_requests || 0);
     const upstreamErrors = Number(metrics.upstream_errors || 0);
     const latency = Number(metrics.avg_inspection_latency_us || 0);
@@ -328,7 +331,7 @@
     const blockRate = total > 0 ? ((blocked / total) * 100).toFixed(1) : "0.0";
     $("kpi-block-rate").textContent = `${blockRate}% block rate`;
     $("kpi-rate-limited").textContent = `${rateLimited.toLocaleString()} rate limited`;
-    $("kpi-monitored").textContent = `${monitored.toLocaleString()} monitor flags`;
+    $("kpi-monitored").textContent = `${monitored.toLocaleString()} monitor · ${challenged.toLocaleString()} challenged`;
     $("kpi-upstream-errors").textContent = `${upstreamErrors.toLocaleString()} upstream errors`;
 
     // Threat category breakdown bars
@@ -972,6 +975,17 @@
     state.secHeadersDirty = false;
   }
 
+  function syncChallengeForm(ch) {
+    if (!ch) return;
+    $("ch-enabled").checked = Boolean(ch.enabled);
+    const minScore = Number(ch.min_score ?? 0.35);
+    $("ch-min-score").value = minScore.toFixed(2);
+    $("readout-ch-score").textContent = minScore.toFixed(2);
+    $("ch-difficulty").value = String(ch.difficulty_bits ?? 16);
+    $("ch-ttl").value = String(ch.cookie_ttl_secs ?? 1800);
+    state.challengeDirty = false;
+  }
+
   function syncAlertsForm(alerts) {
     if (!alerts) return;
     $("alerts-enabled").checked = Boolean(alerts.enabled);
@@ -1016,6 +1030,9 @@
       if (forcePolicySync || !state.secHeadersDirty) {
         syncSecurityHeadersForm(snapshot.security_headers);
       }
+      if (forcePolicySync || !state.challengeDirty) {
+        syncChallengeForm(snapshot.challenge);
+      }
       if (forcePolicySync || !state.alertsDirty) {
         syncAlertsForm(snapshot.alerts);
       }
@@ -1024,6 +1041,37 @@
       $("status-dot").className = "status-dot is-err";
       $("status-mode-label").textContent = "Disconnected";
       console.error("Failed refreshing control plane:", err);
+    }
+  }
+
+  async function downloadAuditExport(format) {
+    const params = new URLSearchParams({ format, limit: "2000" });
+    if (state.decisionFilter) {
+      params.set("decision", state.decisionFilter);
+    }
+    try {
+      const resp = await fetch(`/__neurawaf/api/events/export?${params.toString()}`, {
+        credentials: "same-origin",
+      });
+      if (resp.status === 401) {
+        showAuthScreen("Session expired. Please sign in again.");
+        return;
+      }
+      if (!resp.ok) {
+        throw new Error(`Export failed (${resp.status})`);
+      }
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = format === "json" ? "neurawaf-audit-events.json" : "neurawaf-audit-events.csv";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      showToast(`Exported audit report (${format.toUpperCase()})`);
+    } catch (err) {
+      showToast(err.message || "Audit export failed", true);
     }
   }
 
@@ -1045,7 +1093,7 @@
       else stopAutoRefresh();
     });
 
-    // Events filtering
+    // Events filtering & export
     document.querySelectorAll("#events-filter-group .seg-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
         document.querySelectorAll("#events-filter-group .seg-btn").forEach((b) => b.classList.remove("is-active"));
@@ -1059,6 +1107,9 @@
       state.searchQuery = e.target.value;
       renderEvents();
     });
+
+    $("btn-export-csv").addEventListener("click", () => downloadAuditExport("csv"));
+    $("btn-export-json").addEventListener("click", () => downloadAuditExport("json"));
 
     $("btn-clear-events").addEventListener("click", async () => {
       try {
@@ -1286,6 +1337,38 @@
         });
         syncSecurityHeadersForm(updated);
         showToast("Security response headers saved");
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+
+    // Bot Proof-of-Work Challenge form
+    ["ch-enabled", "ch-difficulty", "ch-ttl"].forEach((id) => {
+      $(id).addEventListener("change", () => {
+        state.challengeDirty = true;
+      });
+    });
+
+    $("ch-min-score").addEventListener("input", (e) => {
+      state.challengeDirty = true;
+      $("readout-ch-score").textContent = Number(e.target.value).toFixed(2);
+    });
+
+    $("challenge-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const payload = {
+        enabled: $("ch-enabled").checked,
+        min_score: Number($("ch-min-score").value),
+        difficulty_bits: Number($("ch-difficulty").value),
+        cookie_ttl_secs: Math.max(60, Number($("ch-ttl").value || 1800)),
+      };
+      try {
+        const updated = await apiFetch("/__neurawaf/api/challenge", {
+          method: "PUT",
+          body: JSON.stringify(payload),
+        });
+        syncChallengeForm(updated);
+        showToast("Bot Proof-of-Work challenge settings saved");
       } catch (err) {
         showToast(err.message, true);
       }

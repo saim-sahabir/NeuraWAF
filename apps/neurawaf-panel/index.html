@@ -290,12 +290,15 @@
               <div class="segmented" id="events-filter-group" role="group" aria-label="Filter by decision">
                 <button class="seg-btn is-active" id="filter-all" data-decision="" type="button">All</button>
                 <button class="seg-btn" id="filter-block" data-decision="block" type="button">Blocked</button>
+                <button class="seg-btn" id="filter-challenged" data-decision="challenged" type="button">Challenged</button>
                 <button class="seg-btn" id="filter-monitor" data-decision="monitor_flag" type="button">Monitor</button>
                 <button class="seg-btn" id="filter-allow" data-decision="allow" type="button">Allowed</button>
                 <button class="seg-btn" id="filter-ratelimit" data-decision="rate_limited" type="button">Rate Limited</button>
               </div>
               <div class="toolbar-actions">
                 <input type="search" id="events-search" class="input" placeholder="Filter by path, IP, rule, or request ID…" aria-label="Search events" />
+                <button class="btn btn-secondary" id="btn-export-csv" type="button">Export CSV</button>
+                <button class="btn btn-secondary" id="btn-export-json" type="button">Export JSON</button>
                 <button class="btn btn-secondary" id="btn-clear-events" type="button">Clear Log</button>
               </div>
             </div>
@@ -703,6 +706,52 @@
 
               <div class="form-actions">
                 <button class="btn btn-primary" id="btn-save-sec-headers" type="submit">Save Security Headers</button>
+              </div>
+            </form>
+          </section>
+
+          <section class="panel">
+            <div class="panel-header">
+              <h2>Bot Proof-of-Work Challenge (SHA-256)</h2>
+              <span class="panel-meta">Challenges AI/behavioral bots without bypassing OWASP block rules</span>
+            </div>
+
+            <form id="challenge-form" class="form-stack">
+              <div class="inline-fields">
+                <label class="toggle-inline" for="ch-enabled">
+                  <input type="checkbox" id="ch-enabled" />
+                  <span>Enable interactive SHA-256 browser challenge</span>
+                </label>
+              </div>
+
+              <div class="inline-fields">
+                <div class="field field-grow">
+                  <div class="field-row">
+                    <label class="field-label" for="ch-min-score">Min Challenge Score</label>
+                    <span class="mono field-readout" id="readout-ch-score">0.35</span>
+                  </div>
+                  <input type="range" id="ch-min-score" min="0.10" max="0.95" step="0.05" value="0.35" />
+                </div>
+
+                <div class="field field-sm" style="width: 190px;">
+                  <label class="field-label" for="ch-difficulty">Difficulty (Leading Zero Bits)</label>
+                  <select id="ch-difficulty" class="select mono">
+                    <option value="12">12 bits (~4k hashes)</option>
+                    <option value="14">14 bits (~16k hashes)</option>
+                    <option value="16" selected>16 bits (~65k hashes)</option>
+                    <option value="18">18 bits (~262k hashes)</option>
+                    <option value="20">20 bits (~1M hashes)</option>
+                  </select>
+                </div>
+
+                <div class="field field-sm" style="width: 170px;">
+                  <label class="field-label" for="ch-ttl">Clearance TTL (sec)</label>
+                  <input type="number" id="ch-ttl" class="input mono" min="60" max="86400" value="1800" />
+                </div>
+              </div>
+
+              <div class="form-actions">
+                <button class="btn btn-primary" id="btn-save-challenge" type="submit">Save Challenge Settings</button>
               </div>
             </form>
           </section>

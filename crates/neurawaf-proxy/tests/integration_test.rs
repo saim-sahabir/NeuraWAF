@@ -1419,3 +1419,151 @@ async fn cidr_subnets_trusted_proxies_and_security_headers() {
     let _ = std::fs::remove_file(format!("{db_path_str}-wal"));
     let _ = std::fs::remove_file(format!("{db_path_str}-shm"));
 }
+
+#[tokio::test]
+async fn audit_exports_and_pow_bot_challenge_end_to_end() {
+    let upstream = spawn_mock_upstream().await;
+    let waf_addr = spawn_waf(config_with_auth_disabled(upstream)).await;
+    let client = reqwest::Client::new();
+
+    // 1. Enable SHA-256 Proof-of-Work challenge live via Control Plane API
+    let enable_ch = client
+        .put(format!("http://{waf_addr}/__neurawaf/api/challenge"))
+        .json(&json!({
+            "enabled": true,
+            "min_score": 0.35,
+            "difficulty_bits": 10,
+            "cookie_ttl_secs": 600
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(enable_ch.status(), reqwest::StatusCode::OK);
+
+    // 2. Suspicious behavioral/AI request (headless UA + deep path + comment marker, zero OWASP rule hits) gets challenged
+    let bot_ip = "198.51.100.88";
+    let suspicious_url = format!("http://{waf_addr}/a/b/c/d/e/f/g/h/i/j/k/scrape?q=/*probe*/");
+    let ch_resp = client
+        .get(&suspicious_url)
+        .header("x-forwarded-for", bot_ip)
+        .header("user-agent", "HeadlessChrome/120.0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ch_resp.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(
+        ch_resp.headers().get("x-neurawaf-decision").unwrap(),
+        "challenged"
+    );
+    let token = ch_resp
+        .headers()
+        .get("x-neurawaf-challenge-token")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let difficulty: u8 = ch_resp
+        .headers()
+        .get("x-neurawaf-challenge-difficulty")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let ch_html = ch_resp.text().await.unwrap();
+    assert!(ch_html.contains("data-neurawaf-challenge=\"pow\""));
+
+    // 3. Solve SHA-256 PoW and exchange for signed IP-bound clearance cookie
+    let solution = neurawaf_proxy::solve_pow_token(&token, difficulty);
+    let verify_resp = client
+        .post(format!("http://{waf_addr}/__neurawaf/challenge/verify"))
+        .header("x-forwarded-for", bot_ip)
+        .json(&json!({ "token": token, "solution": solution }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(verify_resp.status(), reqwest::StatusCode::OK);
+    let set_cookie = verify_resp
+        .headers()
+        .get(reqwest::header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let clearance_pair = set_cookie.split(';').next().unwrap().to_string();
+    assert!(clearance_pair.starts_with("neurawaf_clearance="));
+
+    // 4. Replaying the same request with clearance cookie passes cleanly to upstream
+    let cleared_resp = client
+        .get(&suspicious_url)
+        .header("x-forwarded-for", bot_ip)
+        .header("user-agent", "HeadlessChrome/120.0")
+        .header("cookie", &clearance_pair)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cleared_resp.status(), reqwest::StatusCode::OK);
+
+    // 5. Clearance cookie NEVER bypasses deterministic OWASP rules (SQLi still hard-blocked)
+    let sqli_with_cookie = client
+        .get(format!(
+            "http://{waf_addr}/api/users?id=1%27%20UNION%20SELECT%201,2%20FROM%20information_schema.tables%20--%20"
+        ))
+        .header("x-forwarded-for", bot_ip)
+        .header("cookie", &clearance_pair)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sqli_with_cookie.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(
+        sqli_with_cookie
+            .headers()
+            .get("x-neurawaf-decision")
+            .unwrap(),
+        "block"
+    );
+
+    // 6. Prometheus exposes challenged decision counter
+    let prom_text = client
+        .get(format!("http://{waf_addr}/__neurawaf/prometheus"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(prom_text.contains(r#"neurawaf_requests_by_decision_total{decision="challenged"} 1"#));
+
+    // 7. Audit exports: CSV and decision-filtered JSON
+    let csv_resp = client
+        .get(format!(
+            "http://{waf_addr}/__neurawaf/api/events/export?format=csv"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(csv_resp.status(), reqwest::StatusCode::OK);
+    assert!(csv_resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("text/csv"));
+    let csv_body = csv_resp.text().await.unwrap();
+    assert!(csv_body.starts_with("timestamp,request_id,client_ip,"));
+    assert!(csv_body.contains(",challenged,"));
+    assert!(csv_body.contains(",block,"));
+
+    let json_export: Value = client
+        .get(format!(
+            "http://{waf_addr}/__neurawaf/api/events/export?format=json&decision=challenged"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(json_export["count"].as_u64(), Some(1));
+    assert_eq!(json_export["events"][0]["decision"], "challenged");
+}

@@ -26,6 +26,7 @@ pub enum ThreatCategory {
 pub enum Decision {
     Allow,
     MonitorFlag,
+    Challenged,
     Block,
     RateLimited,
 }

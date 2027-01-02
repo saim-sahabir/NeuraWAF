@@ -13,6 +13,7 @@ pub struct MetricsRegistry {
     allowed_requests: AtomicU64,
     blocked_requests: AtomicU64,
     monitored_flags: AtomicU64,
+    challenged_requests: AtomicU64,
     rate_limited_requests: AtomicU64,
     upstream_errors: AtomicU64,
     alerts_sent: AtomicU64,
@@ -27,6 +28,7 @@ pub struct MetricsSnapshot {
     pub allowed_requests: u64,
     pub blocked_requests: u64,
     pub monitored_flags: u64,
+    pub challenged_requests: u64,
     pub rate_limited_requests: u64,
     pub upstream_errors: u64,
     pub alerts_sent: u64,
@@ -88,6 +90,9 @@ impl MetricsRegistry {
             Decision::MonitorFlag => {
                 self.monitored_flags.fetch_add(1, Ordering::Relaxed);
             }
+            Decision::Challenged => {
+                self.challenged_requests.fetch_add(1, Ordering::Relaxed);
+            }
             Decision::RateLimited => {
                 self.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
             }
@@ -127,6 +132,7 @@ impl MetricsRegistry {
             allowed_requests: self.allowed_requests.load(Ordering::Relaxed),
             blocked_requests: self.blocked_requests.load(Ordering::Relaxed),
             monitored_flags: self.monitored_flags.load(Ordering::Relaxed),
+            challenged_requests: self.challenged_requests.load(Ordering::Relaxed),
             rate_limited_requests: rate_limited,
             upstream_errors: self.upstream_errors.load(Ordering::Relaxed),
             alerts_sent: self.alerts_sent.load(Ordering::Relaxed),
@@ -167,6 +173,11 @@ impl MetricsRegistry {
             out,
             "neurawaf_requests_by_decision_total{{decision=\"monitor_flag\"}} {}",
             snap.monitored_flags
+        );
+        let _ = writeln!(
+            out,
+            "neurawaf_requests_by_decision_total{{decision=\"challenged\"}} {}",
+            snap.challenged_requests
         );
         let _ = writeln!(
             out,

@@ -32,6 +32,7 @@ pub struct WafConfig {
     pub tls: TlsConfig,
     pub alerts: AlertsConfig,
     pub security_headers: SecurityHeadersConfig,
+    pub challenge: ChallengeConfig,
     /// Optional multi-host virtual-host routing rules with per-site WAF policy overrides.
     pub sites: Vec<SiteRoute>,
 }
@@ -450,6 +451,52 @@ impl SecurityHeadersConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChallengeConfig {
+    /// Issue a SHA-256 Proof-of-Work browser challenge for suspicious behavioral/AI requests.
+    pub enabled: bool,
+    /// Minimum combined threat score (0.0 - 1.0) required to trigger a PoW challenge
+    /// when no deterministic OWASP/custom block rule triggered.
+    pub min_score: f32,
+    /// Leading zero bits required in `SHA-256(token + ":" + solution)` (range 4..=24).
+    pub difficulty_bits: u8,
+    /// Signed clearance cookie lifetime in seconds after solving the challenge.
+    pub cookie_ttl_secs: u64,
+}
+
+impl Default for ChallengeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            min_score: 0.35,
+            difficulty_bits: 16,
+            cookie_ttl_secs: 1800,
+        }
+    }
+}
+
+impl ChallengeConfig {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if !(0.0..=1.0).contains(&self.min_score) {
+            return Err(ConfigError::Validation(
+                "challenge.min_score must be between 0.0 and 1.0".to_string(),
+            ));
+        }
+        if !(4..=24).contains(&self.difficulty_bits) {
+            return Err(ConfigError::Validation(
+                "challenge.difficulty_bits must be between 4 and 24".to_string(),
+            ));
+        }
+        if self.cookie_ttl_secs == 0 {
+            return Err(ConfigError::Validation(
+                "challenge.cookie_ttl_secs must be greater than 0".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl WafConfig {
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let path_ref = path.as_ref();
@@ -543,6 +590,7 @@ impl WafConfig {
             ));
         }
         self.security_headers.validate()?;
+        self.challenge.validate()?;
         for site in &self.sites {
             site.validate()?;
         }

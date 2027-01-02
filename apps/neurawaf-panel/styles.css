@@ -675,6 +675,11 @@ body {
   color: var(--warn);
 }
 
+.badge-challenged {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
 .badge-ratelimit {
   background: #f1f5f9;
   color: #334155;

@@ -102,6 +102,16 @@ permissions_policy = "geolocation=(), microphone=(), camera=()"
 # Strip upstream Server and X-Powered-By fingerprinting headers
 strip_server_headers = true
 
+[challenge]
+# Issue a SHA-256 Proof-of-Work browser verification page for suspicious AI/behavioral traffic
+enabled = false
+# Minimum combined threat score (0.0 - 1.0) required to trigger a PoW challenge (when no OWASP block rule fired)
+min_score = 0.35
+# Leading zero bits required in SHA-256(token + ":" + solution) (4..=24; 16 ~= 15-40ms in browser)
+difficulty_bits = 16
+# Signed IP-bound clearance cookie lifetime in seconds
+cookie_ttl_secs = 1800
+
 # Optional multi-host virtual-host routing with per-site WAF policy overrides.
 # Exact hostnames take precedence over wildcard patterns (e.g. *.example.com).
 # Unmatched hosts fall back to [server].upstream_url and global [policy].
