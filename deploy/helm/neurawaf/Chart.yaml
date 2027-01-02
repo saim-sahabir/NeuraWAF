@@ -1,0 +1,19 @@
+apiVersion: v2
+name: neurawaf
+description: AI-driven Web Application Firewall (WAF), async Rust reverse proxy, and embedded Web Control Panel
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+home: https://github.com/saim-sahabir/NeuraWAF
+sources:
+  - https://github.com/saim-sahabir/NeuraWAF
+keywords:
+  - waf
+  - security
+  - ai
+  - reverse-proxy
+  - rust
+  - dlp
+maintainers:
+  - name: NeuraWAF Maintainers
+    url: https://github.com/saim-sahabir/NeuraWAF

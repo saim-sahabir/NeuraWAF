@@ -1,0 +1,13 @@
+NeuraWAF has been deployed!
+
+1. Port-forward to inspect the embedded Web Control Panel locally:
+   kubectl --namespace {{ .Release.Namespace }} port-forward svc/{{ include "neurawaf.fullname" . }} 8080:{{ .Values.service.port }}
+   Open: {{ ternary "https" "http" .Values.tls.enabled }}://127.0.0.1:8080/__neurawaf/
+
+2. Zero-downtime configuration hot-reload after editing the ConfigMap:
+   - Send SIGHUP to the pod or call:
+     curl -X POST -H "Authorization: Bearer $NEURAWAF_API_TOKEN" \
+       {{ ternary "https" "http" .Values.tls.enabled }}://127.0.0.1:8080/__neurawaf/api/reload
+
+3. Prometheus metrics endpoint:
+   {{ ternary "https" "http" .Values.tls.enabled }}://127.0.0.1:8080/__neurawaf/prometheus

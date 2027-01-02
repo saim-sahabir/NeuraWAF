@@ -22,7 +22,7 @@ impl ResolvedRoute {
 /// Thread-safe runtime virtual-host router supporting exact hosts, wildcard subdomains,
 /// multi-backend upstream pools, and per-site WAF policy overrides with fallback to the default pool.
 pub struct SiteRouter {
-    default_upstreams: Vec<String>,
+    default_upstreams: RwLock<Vec<String>>,
     sites: RwLock<Vec<SiteRoute>>,
 }
 
@@ -34,27 +34,44 @@ impl SiteRouter {
             .filter(|u| !u.is_empty())
             .collect();
         let router = Self {
-            default_upstreams: cleaned,
+            default_upstreams: RwLock::new(cleaned),
             sites: RwLock::new(Vec::new()),
         };
         router.load_sites(initial_sites);
         router
     }
 
-    pub fn default_upstream(&self) -> &str {
-        self.default_upstreams
-            .first()
-            .map(String::as_str)
-            .unwrap_or("")
+    pub fn update_default_upstreams(&self, default_upstreams: Vec<String>) {
+        let cleaned: Vec<String> = default_upstreams
+            .into_iter()
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty())
+            .collect();
+        if !cleaned.is_empty() {
+            if let Ok(mut guard) = self.default_upstreams.write() {
+                *guard = cleaned;
+            }
+        }
     }
 
-    pub fn default_upstreams(&self) -> &[String] {
-        &self.default_upstreams
+    pub fn default_upstream(&self) -> String {
+        self.default_upstreams
+            .read()
+            .ok()
+            .and_then(|g| g.first().cloned())
+            .unwrap_or_default()
+    }
+
+    pub fn default_upstreams(&self) -> Vec<String> {
+        self.default_upstreams
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     /// Collects all unique configured upstream URLs across default pool and enabled virtual hosts.
     pub fn all_upstream_urls(&self) -> Vec<String> {
-        let mut urls = self.default_upstreams.clone();
+        let mut urls = self.default_upstreams();
         if let Ok(guard) = self.sites.read() {
             for site in guard.iter().filter(|s| s.enabled) {
                 for u in site.effective_upstreams() {
@@ -157,7 +174,7 @@ impl SiteRouter {
 
         ResolvedRoute {
             site: None,
-            upstream_urls: self.default_upstreams.clone(),
+            upstream_urls: self.default_upstreams(),
             preserve_host: false,
         }
     }

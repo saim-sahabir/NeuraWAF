@@ -318,6 +318,16 @@
     if (tpEl) {
       tpEl.textContent = trusted.length > 0 ? trusted.join(", ") : "None (direct peer IP only)";
     }
+
+    const reloadBtn = $("btn-reload-config");
+    if (reloadBtn) {
+      if (health.config_path) {
+        reloadBtn.classList.remove("is-hidden");
+        reloadBtn.title = `Hot-reload ${health.config_path} with zero downtime`;
+      } else {
+        reloadBtn.classList.add("is-hidden");
+      }
+    }
   }
 
   function renderMetrics(metrics) {
@@ -1272,6 +1282,19 @@
     $("btn-jump-policy").addEventListener("click", () => switchView("policy"));
     $("btn-jump-events").addEventListener("click", () => switchView("events"));
     $("btn-refresh").addEventListener("click", () => refreshAll(true));
+
+    const reloadBtn = $("btn-reload-config");
+    if (reloadBtn) {
+      reloadBtn.addEventListener("click", async () => {
+        try {
+          const summary = await apiFetch("/__neurawaf/api/reload", { method: "POST" });
+          showToast(`Reloaded config (mode=${summary.mode}, sites=${summary.sites_count})`);
+          await refreshAll(true);
+        } catch (err) {
+          showToast(err.message || "Config reload failed", true);
+        }
+      });
+    }
 
     $("toggle-autorefresh").addEventListener("change", (e) => {
       if (e.target.checked) {
