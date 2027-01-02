@@ -1,0 +1,175 @@
+# Default values for NeuraWAF Helm chart.
+
+replicaCount: 1
+
+image:
+  repository: ghcr.io/saim-sahabir/neurawaf
+  pullPolicy: IfNotPresent
+  # Overrides the image tag whose default is the chart appVersion.
+  tag: ""
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  automount: false
+  annotations: {}
+  name: ""
+
+podAnnotations:
+  prometheus.io/scrape: "true"
+  prometheus.io/path: "/__neurawaf/prometheus"
+  prometheus.io/port: "8080"
+
+podLabels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+service:
+  type: ClusterIP
+  port: 8080
+  annotations: {}
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 1000m
+    memory: 512Mi
+
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 75
+
+# NeuraWAF TOML configuration rendered into a mounted ConfigMap (/etc/neurawaf/neurawaf.toml)
+config:
+  listenAddr: "0.0.0.0:8080"
+  upstreamUrl: "http://upstream-service.default.svc.cluster.local:80"
+  upstreamUrls: []
+  healthCheckPath: ""
+  healthCheckIntervalSecs: 15
+  maxBodyBytes: 1048576
+  upstreamTimeoutSecs: 30
+  trustedProxies:
+    - "10.0.0.0/8"
+    - "172.16.0.0/12"
+    - "192.168.0.0/16"
+    - "127.0.0.1/32"
+
+  policy:
+    mode: "block"
+    blockThreshold: 0.65
+    ruleWeight: 0.65
+    aiWeight: 0.35
+
+  ai:
+    provider: "local_statistical"
+    escalationThreshold: 0.25
+    timeoutMs: 2500
+    behavioralProfiling: true
+    adaptiveBaseline: true
+    promptInjectionGuard: true
+    endpoint: ""
+    model: ""
+
+  rateLimit:
+    enabled: true
+    requestsPerWindow: 120
+    windowSecs: 60
+
+  auth:
+    enabled: true
+    username: "admin"
+    sessionTtlSecs: 28800
+    secureCookie: false
+
+  dlp:
+    enabled: false
+    action: "redact"
+    maxInspectBytes: 524288
+    detectCreditCards: true
+    detectSecrets: true
+    detectPrivateKeys: true
+    detectSsn: true
+    detectStackTraces: true
+
+  challenge:
+    enabled: false
+    minScore: 0.35
+    difficultyBits: 16
+    cookieTtlSecs: 1800
+
+  securityHeaders:
+    enabled: true
+    xContentTypeOptions: "nosniff"
+    xFrameOptions: "DENY"
+    referrerPolicy: "strict-origin-when-cross-origin"
+    hsts: "max-age=31536000; includeSubDomains"
+    contentSecurityPolicy: ""
+    permissionsPolicy: "geolocation=(), microphone=(), camera=()"
+    stripServerHeaders: true
+
+  alerts:
+    enabled: false
+    format: "generic"
+    minScore: 0.70
+    cooldownSecs: 60
+    alertOnRateLimit: false
+
+  # Optional raw TOML appended to neurawaf.toml (e.g. [[sites]] or [[path_rate_limits]])
+  extraToml: ""
+
+# Secret values injected via environment variables
+secrets:
+  # Set existingSecret to reference a pre-created Kubernetes Secret instead of creating one
+  existingSecret: ""
+  adminPassword: ""
+  apiToken: ""
+  aiApiKey: ""
+  webhookUrl: ""
+
+# Optional native TLS termination (mounts an existing kubernetes.io/tls Secret at /etc/neurawaf/certs)
+tls:
+  enabled: false
+  secretName: ""
+
+# Optional SQLite persistence volume (/var/lib/neurawaf/neurawaf.db)
+persistence:
+  enabled: true
+  storageClassName: ""
+  accessModes:
+    - ReadWriteOnce
+  size: 1Gi
+
+# Optional Prometheus Operator ServiceMonitor
+serviceMonitor:
+  enabled: false
+  interval: 15s
+  scrapeTimeout: 10s
+  labels: {}
+
+logging:
+  json: true
+  level: "neurawaf=info,neurawaf_proxy=info,neurawaf_ai=info"
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

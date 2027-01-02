@@ -107,6 +107,23 @@ impl PathRateLimiter {
         self.rules.read().map(|g| g.clone()).unwrap_or_default()
     }
 
+    pub fn replace_all(&self, rules: Vec<PathRateLimitRule>) {
+        let mut normalized = Vec::with_capacity(rules.len());
+        for rule in rules {
+            if let Ok(clean) = normalize_rule(rule) {
+                normalized.push(clean);
+            }
+        }
+        sort_rules(&mut normalized);
+        let active_ids: std::collections::HashSet<String> =
+            normalized.iter().map(|r| r.id.clone()).collect();
+        if let Ok(mut guard) = self.rules.write() {
+            *guard = normalized;
+        }
+        self.buckets
+            .retain(|(rule_id, _), _| active_ids.contains(rule_id));
+    }
+
     pub fn upsert(&self, rule: PathRateLimitRule) -> Result<PathRateLimitRule, String> {
         let clean = normalize_rule(rule)?;
         if let Ok(mut guard) = self.rules.write() {

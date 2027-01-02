@@ -89,6 +89,7 @@ Client Request
 | `/__neurawaf/metrics` | `GET` | Protected | Real-time JSON counters, average latency, and category breakdown |
 | `/__neurawaf/prometheus` | `GET` | Protected | Prometheus text exposition format (`0.0.4`) for Grafana / Prometheus |
 | `/__neurawaf/api/overview` | `GET` | Protected | Consolidated snapshot for the Web Control Panel |
+| `/__neurawaf/api/reload` | `POST` | Protected | Zero-downtime hot-reload of bound TOML config file (same engine as `SIGHUP`) |
 | `/__neurawaf/api/events` | `GET`, `DELETE` | Protected | Query or clear recent security events (`?limit=50&decision=block`) |
 | `/__neurawaf/api/events/stream` | `GET` | Protected | Real-time Server-Sent Events (`text/event-stream`) security telemetry feed |
 | `/__neurawaf/api/events/export` | `GET` | Protected | Download audit report (`?format=csv\|json&limit=1000&decision=block`) |
@@ -111,6 +112,30 @@ Client Request
 | `/__neurawaf/api/inspect` | `POST` | Protected | Dry-run payload inspection through the live hybrid engine |
 
 ## Production Operations
+
+### Zero-Downtime Config Hot-Reload (`SIGHUP` & Control Plane API)
+
+When started with `--config <path>`, NeuraWAF reloads policies, DLP settings, bot challenges, security headers, trusted proxies, virtual-host routes, default upstream pools, and per-path rate-limit rules with zero dropped connections. Invalid TOML edits are safely rejected while keeping the previous live configuration intact:
+
+```bash
+# Send SIGHUP on Linux/macOS
+kill -HUP $(pidof neurawaf)
+
+# Or trigger remotely via Control Plane API
+curl -X POST -H "Authorization: Bearer $NEURAWAF_API_TOKEN" http://127.0.0.1:8080/__neurawaf/api/reload
+```
+
+### Kubernetes Helm Chart (`deploy/helm/neurawaf`)
+
+```bash
+helm upgrade --install neurawaf ./deploy/helm/neurawaf \
+  --namespace security --create-namespace \
+  --set config.upstreamUrl="http://my-app.default.svc.cluster.local:80" \
+  --set secrets.adminPassword="change-me" \
+  --set secrets.apiToken="my-prometheus-token"
+```
+
+Includes non-root `securityContext` (`readOnlyRootFilesystem: true`), `/__neurawaf/health` liveness/readiness probes, ConfigMap checksum rolling reloads, optional SQLite PVC, native TLS Secret mounts, HPA, and Prometheus Operator `ServiceMonitor`.
 
 ### Native HTTPS / TLS Termination (`rustls`)
 
@@ -139,6 +164,13 @@ docker compose up -d --build
 - Web Control Panel: `http://127.0.0.1:8080/__neurawaf/`
 - Grafana (pre-provisioned **NeuraWAF — AI Security & Edge Telemetry** dashboard): `http://127.0.0.1:3001`
 - Prometheus UI (scraping `/__neurawaf/prometheus` with Bearer token): `http://127.0.0.1:9090`
+
+### Multi-Arch Releases (`.github/workflows/release.yml`)
+
+Pushing a semver tag (`git tag v0.1.0 && git push origin v0.1.0`) automatically builds and publishes:
+- Static release tarballs + `SHA256SUMS.txt` for `linux-x86_64` and `linux-aarch64`
+- Packaged Helm chart (`.tgz`)
+- Multi-arch OCI container images (`linux/amd64`, `linux/arm64`) on `ghcr.io/saim-sahabir/neurawaf`
 
 ## Quick Start
 

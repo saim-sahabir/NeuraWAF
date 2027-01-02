@@ -1949,3 +1949,199 @@ async fn response_dlp_and_path_rate_limits_end_to_end() {
     assert!(prom_text.contains("neurawaf_path_rate_limits_total 1"));
     assert!(prom_text.contains("neurawaf_path_rate_limits_enabled 0"));
 }
+
+#[tokio::test]
+async fn config_hot_reload_from_toml_file_and_validation_guard() {
+    let upstream_a = spawn_tagged_upstream("node-a").await;
+    let upstream_b = spawn_tagged_upstream("node-b").await;
+
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let cfg_path = std::env::temp_dir().join(format!("neurawaf_reload_{id}.toml"));
+
+    let initial_toml = format!(
+        r#"
+[server]
+listen_addr = "127.0.0.1:0"
+upstream_url = "http://{upstream_a}"
+trusted_proxies = ["127.0.0.1/32"]
+
+[policy]
+mode = "block"
+block_threshold = 0.65
+
+[auth]
+enabled = false
+
+[storage]
+enabled = true
+path = ":memory:"
+
+[dlp]
+enabled = false
+action = "redact"
+"#
+    );
+    std::fs::write(&cfg_path, &initial_toml).unwrap();
+
+    let cfg = WafConfig::from_file(&cfg_path).unwrap();
+    let state = AppState::from_config_with_path(cfg, Some(cfg_path.clone())).unwrap();
+    let router = build_router(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let waf_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let client = reqwest::Client::new();
+
+    // 1. Initial state: block mode blocks SQLi and routes default to node-a
+    let sqli_initial = client
+        .get(format!(
+            "http://{waf_addr}/users?id=1%27%20OR%201=1%20--%20"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sqli_initial.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let initial_ok: Value = client
+        .get(format!("http://{waf_addr}/hello"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(initial_ok["backend"], "node-a");
+
+    // 2. Edit TOML on disk: switch to monitor mode, point default upstream to node-b, enable DLP, add site & path rate limit
+    let updated_toml = format!(
+        r#"
+[server]
+listen_addr = "127.0.0.1:0"
+upstream_url = "http://{upstream_b}"
+trusted_proxies = ["127.0.0.1/32", "10.0.0.0/8"]
+
+[policy]
+mode = "monitor"
+block_threshold = 0.65
+
+[auth]
+enabled = false
+
+[storage]
+enabled = true
+path = ":memory:"
+
+[dlp]
+enabled = true
+action = "block"
+
+[[path_rate_limits]]
+id = "RL-HOT"
+name = "Hot Reloaded Path Limit"
+path_prefix = "/hot"
+methods = ["GET"]
+requests_per_window = 1
+window_secs = 60
+enabled = true
+
+[[sites]]
+id = "SITE-HOT"
+name = "Hot Site"
+host = "hot.example.test"
+upstream_url = "http://{upstream_a}"
+enabled = true
+"#
+    );
+    std::fs::write(&cfg_path, &updated_toml).unwrap();
+
+    let reload_resp = client
+        .post(format!("http://{waf_addr}/__neurawaf/api/reload"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reload_resp.status(), reqwest::StatusCode::OK);
+    let summary: Value = reload_resp.json().await.unwrap();
+    assert_eq!(summary["mode"], "monitor");
+    assert_eq!(summary["dlp_enabled"], true);
+    assert_eq!(summary["sites_count"], 1);
+    assert_eq!(summary["path_rate_limits_count"], 1);
+    assert_eq!(summary["trusted_proxies_count"], 2);
+
+    // Verify monitor mode + new default upstream (node-b) took effect immediately
+    let sqli_after = client
+        .get(format!(
+            "http://{waf_addr}/users?id=1%27%20OR%201=1%20--%20"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sqli_after.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        sqli_after
+            .headers()
+            .get("x-neurawaf-decision")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "monitor_flag"
+    );
+    let sqli_body: Value = sqli_after.json().await.unwrap();
+    assert_eq!(sqli_body["backend"], "node-b");
+
+    // Verify newly loaded site route works immediately
+    let hot_site: Value = client
+        .get(format!("http://{waf_addr}/ping"))
+        .header("host", "hot.example.test")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hot_site["backend"], "node-a");
+
+    // Verify newly loaded per-path rate limit enforces 1 req / 60s on /hot
+    let h1 = client
+        .get(format!("http://{waf_addr}/hot"))
+        .header("x-forwarded-for", "198.51.100.88")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(h1.status(), reqwest::StatusCode::OK);
+    let h2 = client
+        .get(format!("http://{waf_addr}/hot"))
+        .header("x-forwarded-for", "198.51.100.88")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(h2.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+
+    // 3. Invalid TOML edit is rejected cleanly with 400 while preserving live monitor mode
+    std::fs::write(&cfg_path, "[policy]\nblock_threshold = 99.0\n").unwrap();
+    let bad_reload = client
+        .post(format!("http://{waf_addr}/__neurawaf/api/reload"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_reload.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let overview: Value = client
+        .get(format!("http://{waf_addr}/__neurawaf/api/overview"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(overview["policy"]["mode"], "monitor");
+    assert_eq!(overview["dlp"]["enabled"], true);
+
+    let _ = std::fs::remove_file(&cfg_path);
+}

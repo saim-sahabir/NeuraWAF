@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,7 @@ use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use neurawaf_core::config::{
     AlertsConfig, ChallengeConfig, DlpAction, DlpConfig, PathRateLimitRule, PolicyConfig,
     SecurityHeadersConfig, SiteRoute, WafConfig, WafMode,
@@ -26,7 +27,7 @@ use neurawaf_core::net::IpEntry;
 use neurawaf_engine::InspectionEngine;
 use neurawaf_rules::RuleError;
 use neurawaf_storage::Storage;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
@@ -47,9 +48,23 @@ use crate::upstream::{spawn_active_health_checker, UpstreamPool};
 const DEFAULT_EVENT_LOG_CAPACITY: usize = 250;
 const SSE_BROADCAST_CAPACITY: usize = 256;
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ReloadSummary {
+    pub reloaded_at: DateTime<Utc>,
+    pub config_path: Option<String>,
+    pub mode: WafMode,
+    pub default_upstreams: Vec<String>,
+    pub sites_count: usize,
+    pub path_rate_limits_count: usize,
+    pub dlp_enabled: bool,
+    pub challenge_enabled: bool,
+    pub trusted_proxies_count: usize,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<WafConfig>,
+    pub config_path: Option<PathBuf>,
     pub engine: Arc<InspectionEngine>,
     pub sites: Arc<SiteRouter>,
     pub upstreams: Arc<UpstreamPool>,
@@ -60,7 +75,7 @@ pub struct AppState {
     pub alerts: Arc<AlertDispatcher>,
     pub challenge: Arc<ChallengeManager>,
     pub dlp: Arc<DlpInspector>,
-    pub trusted_proxies: Arc<Vec<IpEntry>>,
+    pub trusted_proxies: Arc<RwLock<Vec<IpEntry>>>,
     pub security_headers: Arc<RwLock<SecurityHeadersConfig>>,
     pub storage: Option<Arc<Storage>>,
     pub metrics: Arc<MetricsRegistry>,
@@ -71,6 +86,13 @@ pub struct AppState {
 
 impl AppState {
     pub fn from_config(config: WafConfig) -> anyhow::Result<Self> {
+        Self::from_config_with_path(config, None)
+    }
+
+    pub fn from_config_with_path(
+        config: WafConfig,
+        config_path: Option<PathBuf>,
+    ) -> anyhow::Result<Self> {
         config.validate()?;
         let engine = InspectionEngine::new(config.policy.clone(), &config.ai);
         let sites = SiteRouter::new(config.server.effective_upstreams(), config.sites.clone());
@@ -199,6 +221,7 @@ impl AppState {
 
         Ok(Self {
             config: Arc::new(config),
+            config_path,
             engine: Arc::new(engine),
             sites: sites_arc,
             upstreams: upstreams_arc,
@@ -209,7 +232,7 @@ impl AppState {
             alerts: Arc::new(alerts),
             challenge: Arc::new(challenge),
             dlp: Arc::new(dlp),
-            trusted_proxies: Arc::new(trusted_proxies),
+            trusted_proxies: Arc::new(RwLock::new(trusted_proxies)),
             security_headers: Arc::new(security_headers),
             storage,
             metrics: Arc::new(MetricsRegistry::new()),
@@ -217,6 +240,100 @@ impl AppState {
             event_tx,
             http_client,
         })
+    }
+
+    /// Re-reads and validates the bound TOML configuration file and applies live reloadable settings
+    /// with zero downtime. Leaves the existing live configuration intact if parsing or validation fails.
+    pub fn reload_from_file(&self) -> Result<ReloadSummary, String> {
+        let Some(ref path) = self.config_path else {
+            return Err(
+                "no TOML config file is bound to this instance (start with --config <path>)"
+                    .to_string(),
+            );
+        };
+        let next = WafConfig::from_file(path).map_err(|err| err.to_string())?;
+        self.reload_from_config(next)
+    }
+
+    /// Validates and atomically applies hot-reloadable configuration sections without restarting.
+    pub fn reload_from_config(&self, next: WafConfig) -> Result<ReloadSummary, String> {
+        next.validate().map_err(|err| err.to_string())?;
+
+        let parsed_proxies: Vec<IpEntry> = next
+            .server
+            .trusted_proxies
+            .iter()
+            .filter_map(|raw| IpEntry::parse(raw).ok())
+            .collect();
+
+        let updated_policy = self
+            .engine
+            .update_policy(next.policy.clone())
+            .map_err(|e| e.to_string())?;
+        let updated_alerts = self.alerts.update_config(next.alerts.clone())?;
+        let updated_challenge = self.challenge.update_config(next.challenge.clone())?;
+        let updated_dlp = self.dlp.update_config(next.dlp.clone())?;
+
+        if let Ok(mut guard) = self.security_headers.write() {
+            *guard = next.security_headers.clone();
+        }
+        if let Ok(mut guard) = self.trusted_proxies.write() {
+            *guard = parsed_proxies.clone();
+        }
+
+        self.sites
+            .update_default_upstreams(next.server.effective_upstreams());
+        if !next.sites.is_empty() {
+            self.sites.load_sites(next.sites.clone());
+        }
+        self.upstreams
+            .ensure_registered(&self.sites.all_upstream_urls());
+
+        if !next.path_rate_limits.is_empty() {
+            self.path_rate_limiter
+                .replace_all(next.path_rate_limits.clone());
+        }
+
+        if let Some(store) = &self.storage {
+            let _ = store.save_policy(&updated_policy);
+            let _ = store.save_alerts_config(&updated_alerts);
+            let _ = store.save_security_headers_config(&next.security_headers);
+            let _ = store.save_challenge_config(&updated_challenge);
+            let _ = store.save_dlp_config(&updated_dlp);
+            for site in self.sites.list() {
+                let _ = store.upsert_site(&site);
+            }
+            for rule in self.path_rate_limiter.list() {
+                let _ = store.upsert_path_rate_limit(&rule);
+            }
+        }
+
+        let summary = ReloadSummary {
+            reloaded_at: Utc::now(),
+            config_path: self
+                .config_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            mode: updated_policy.mode,
+            default_upstreams: self.sites.default_upstreams(),
+            sites_count: self.sites.list().len(),
+            path_rate_limits_count: self.path_rate_limiter.list().len(),
+            dlp_enabled: updated_dlp.enabled,
+            challenge_enabled: updated_challenge.enabled,
+            trusted_proxies_count: parsed_proxies.len(),
+        };
+
+        info!(
+            mode = ?summary.mode,
+            sites = summary.sites_count,
+            path_rate_limits = summary.path_rate_limits_count,
+            dlp_enabled = summary.dlp_enabled,
+            challenge_enabled = summary.challenge_enabled,
+            trusted_proxies = summary.trusted_proxies_count,
+            "Hot-reloaded NeuraWAF configuration cleanly"
+        );
+
+        Ok(summary)
     }
 
     fn record_event(&self, event: SecurityEvent) {
@@ -237,6 +354,13 @@ impl AppState {
             .map(|g| g.clone())
             .unwrap_or_default()
     }
+
+    fn trusted_proxies_snapshot(&self) -> Vec<IpEntry> {
+        self.trusted_proxies
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -244,6 +368,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/__neurawaf/metrics", get(metrics_handler))
         .route("/__neurawaf/prometheus", get(prometheus_handler))
         .route("/__neurawaf/api/overview", get(overview_handler))
+        .route("/__neurawaf/api/reload", post(reload_config_handler))
         .route(
             "/__neurawaf/api/events",
             get(list_events_handler).delete(clear_events_handler),
@@ -388,7 +513,8 @@ struct LoginRequest {
 }
 
 async fn auth_login_handler(State(state): State<AppState>, req: Request) -> Response<Body> {
-    let client_ip = extract_client_ip(&req, &state.trusted_proxies);
+    let trusted = state.trusted_proxies_snapshot();
+    let client_ip = extract_client_ip(&req, &trusted);
     let body_bytes = match to_bytes(req.into_body(), 8 * 1024).await {
         Ok(b) => b,
         Err(_) => {
@@ -477,6 +603,7 @@ async fn overview_handler(State(state): State<AppState>) -> impl IntoResponse {
     };
 
     let all_upstreams = state.sites.all_upstream_urls();
+    let trusted_proxies = state.trusted_proxies_snapshot();
     Json(json!({
         "health": {
             "status": "ok",
@@ -484,11 +611,12 @@ async fn overview_handler(State(state): State<AppState>) -> impl IntoResponse {
             "version": env!("CARGO_PKG_VERSION"),
             "mode": state.engine.mode(),
             "ai_analyzer": state.engine.analyzer_name(),
-            "upstream": state.config.server.upstream_url,
+            "upstream": state.sites.default_upstream(),
             "default_upstreams": state.sites.default_upstreams(),
             "auth_enabled": state.auth.is_enabled(),
             "tls_enabled": state.config.tls.enabled,
-            "trusted_proxies": state.trusted_proxies.as_ref(),
+            "trusted_proxies": trusted_proxies,
+            "config_path": state.config_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
         },
         "storage": storage_info,
         "metrics": state.metrics.snapshot(),
@@ -507,6 +635,13 @@ async fn overview_handler(State(state): State<AppState>) -> impl IntoResponse {
         "upstreams": state.upstreams.snapshot(&all_upstreams),
         "ai_intel": state.engine.ai_intel_snapshot(25),
     }))
+}
+
+async fn reload_config_handler(State(state): State<AppState>) -> Response<Body> {
+    match state.reload_from_file() {
+        Ok(summary) => (StatusCode::OK, Json(summary)).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+    }
 }
 
 async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
@@ -739,7 +874,8 @@ struct ChallengeVerifyPayload {
 }
 
 async fn challenge_verify_handler(State(state): State<AppState>, req: Request) -> Response<Body> {
-    let client_ip = extract_client_ip(&req, &state.trusted_proxies);
+    let trusted = state.trusted_proxies_snapshot();
+    let client_ip = extract_client_ip(&req, &trusted);
     let body_bytes = match to_bytes(req.into_body(), 4 * 1024).await {
         Ok(b) => b,
         Err(_) => {
@@ -1442,7 +1578,8 @@ async fn dry_run_inspect_handler(
 }
 
 async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response<Body> {
-    let client_ip = extract_client_ip(&req, &state.trusted_proxies);
+    let trusted = state.trusted_proxies_snapshot();
+    let client_ip = extract_client_ip(&req, &trusted);
     let request_host = extract_request_host(&req);
     let resolved = state.sites.resolve(request_host.as_deref());
     let site_label = resolved.site_label().to_string();

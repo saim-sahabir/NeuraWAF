@@ -15,7 +15,7 @@ pub use alerts::AlertDispatcher;
 pub use auth::{AuthManager, LoginError, SESSION_COOKIE_NAME};
 pub use challenge::{solve_pow_token, ChallengeManager, CLEARANCE_COOKIE_NAME};
 pub use dlp::{DlpInspector, DlpOutcome};
-pub use proxy::{build_router, AppState};
+pub use proxy::{build_router, AppState, ReloadSummary};
 pub use rate_limit::{IpRateLimiter, PathRateLimiter, RateLimitStatus};
 pub use sites::{ResolvedRoute, SiteRouter};
 pub use tls::{build_tls_acceptor, serve_tls};

@@ -1,0 +1,117 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "neurawaf.fullname" . }}-config
+  labels:
+    {{- include "neurawaf.labels" . | nindent 4 }}
+data:
+  neurawaf.toml: |
+    [server]
+    listen_addr = {{ .Values.config.listenAddr | quote }}
+    upstream_url = {{ .Values.config.upstreamUrl | quote }}
+    {{- if .Values.config.upstreamUrls }}
+    upstream_urls = [{{- range $i, $u := .Values.config.upstreamUrls }}{{- if $i }}, {{ end }}{{ $u | quote }}{{- end }}]
+    {{- end }}
+    {{- if .Values.config.healthCheckPath }}
+    health_check_path = {{ .Values.config.healthCheckPath | quote }}
+    {{- end }}
+    health_check_interval_secs = {{ .Values.config.healthCheckIntervalSecs }}
+    max_body_bytes = {{ .Values.config.maxBodyBytes }}
+    upstream_timeout_secs = {{ .Values.config.upstreamTimeoutSecs }}
+    trusted_proxies = [{{- range $i, $p := .Values.config.trustedProxies }}{{- if $i }}, {{ end }}{{ $p | quote }}{{- end }}]
+
+    [policy]
+    mode = {{ .Values.config.policy.mode | quote }}
+    block_threshold = {{ .Values.config.policy.blockThreshold }}
+    rule_weight = {{ .Values.config.policy.ruleWeight }}
+    ai_weight = {{ .Values.config.policy.aiWeight }}
+
+    [ai]
+    provider = {{ .Values.config.ai.provider | quote }}
+    escalation_threshold = {{ .Values.config.ai.escalationThreshold }}
+    timeout_ms = {{ .Values.config.ai.timeoutMs }}
+    behavioral_profiling = {{ .Values.config.ai.behavioralProfiling }}
+    adaptive_baseline = {{ .Values.config.ai.adaptiveBaseline }}
+    prompt_injection_guard = {{ .Values.config.ai.promptInjectionGuard }}
+    {{- if .Values.config.ai.endpoint }}
+    endpoint = {{ .Values.config.ai.endpoint | quote }}
+    {{- end }}
+    {{- if .Values.config.ai.model }}
+    model = {{ .Values.config.ai.model | quote }}
+    {{- end }}
+    api_key_env = "NEURAWAF_AI_API_KEY"
+
+    [rate_limit]
+    enabled = {{ .Values.config.rateLimit.enabled }}
+    requests_per_window = {{ .Values.config.rateLimit.requestsPerWindow }}
+    window_secs = {{ .Values.config.rateLimit.windowSecs }}
+
+    [auth]
+    enabled = {{ .Values.config.auth.enabled }}
+    username = {{ .Values.config.auth.username | quote }}
+    password_env = "NEURAWAF_ADMIN_PASSWORD"
+    api_token_env = "NEURAWAF_API_TOKEN"
+    session_ttl_secs = {{ .Values.config.auth.sessionTtlSecs }}
+    secure_cookie = {{ or .Values.config.auth.secureCookie .Values.tls.enabled }}
+
+    [storage]
+    enabled = {{ .Values.persistence.enabled }}
+    path = "/var/lib/neurawaf/neurawaf.db"
+    max_events = 10000
+
+    [tls]
+    enabled = {{ .Values.tls.enabled }}
+    {{- if .Values.tls.enabled }}
+    cert_path = "/etc/neurawaf/certs/tls.crt"
+    key_path = "/etc/neurawaf/certs/tls.key"
+    {{- end }}
+
+    [alerts]
+    enabled = {{ .Values.config.alerts.enabled }}
+    format = {{ .Values.config.alerts.format | quote }}
+    webhook_url_env = "NEURAWAF_WEBHOOK_URL"
+    min_score = {{ .Values.config.alerts.minScore }}
+    cooldown_secs = {{ .Values.config.alerts.cooldownSecs }}
+    alert_on_rate_limit = {{ .Values.config.alerts.alertOnRateLimit }}
+
+    [security_headers]
+    enabled = {{ .Values.config.securityHeaders.enabled }}
+    {{- if .Values.config.securityHeaders.xContentTypeOptions }}
+    x_content_type_options = {{ .Values.config.securityHeaders.xContentTypeOptions | quote }}
+    {{- end }}
+    {{- if .Values.config.securityHeaders.xFrameOptions }}
+    x_frame_options = {{ .Values.config.securityHeaders.xFrameOptions | quote }}
+    {{- end }}
+    {{- if .Values.config.securityHeaders.referrerPolicy }}
+    referrer_policy = {{ .Values.config.securityHeaders.referrerPolicy | quote }}
+    {{- end }}
+    {{- if .Values.config.securityHeaders.hsts }}
+    hsts = {{ .Values.config.securityHeaders.hsts | quote }}
+    {{- end }}
+    {{- if .Values.config.securityHeaders.contentSecurityPolicy }}
+    content_security_policy = {{ .Values.config.securityHeaders.contentSecurityPolicy | quote }}
+    {{- end }}
+    {{- if .Values.config.securityHeaders.permissionsPolicy }}
+    permissions_policy = {{ .Values.config.securityHeaders.permissionsPolicy | quote }}
+    {{- end }}
+    strip_server_headers = {{ .Values.config.securityHeaders.stripServerHeaders }}
+
+    [challenge]
+    enabled = {{ .Values.config.challenge.enabled }}
+    min_score = {{ .Values.config.challenge.minScore }}
+    difficulty_bits = {{ .Values.config.challenge.difficultyBits }}
+    cookie_ttl_secs = {{ .Values.config.challenge.cookieTtlSecs }}
+
+    [dlp]
+    enabled = {{ .Values.config.dlp.enabled }}
+    action = {{ .Values.config.dlp.action | quote }}
+    max_inspect_bytes = {{ .Values.config.dlp.maxInspectBytes }}
+    detect_credit_cards = {{ .Values.config.dlp.detectCreditCards }}
+    detect_secrets = {{ .Values.config.dlp.detectSecrets }}
+    detect_private_keys = {{ .Values.config.dlp.detectPrivateKeys }}
+    detect_ssn = {{ .Values.config.dlp.detectSsn }}
+    detect_stack_traces = {{ .Values.config.dlp.detectStackTraces }}
+    {{- if .Values.config.extraToml }}
+
+    {{ .Values.config.extraToml | nindent 4 }}
+    {{- end }}

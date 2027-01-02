@@ -158,7 +158,7 @@ async fn main() -> anyhow::Result<()> {
         .parse()
         .with_context(|| format!("invalid listen_addr '{}'", config.server.listen_addr))?;
 
-    let state = AppState::from_config(config.clone())?;
+    let state = AppState::from_config_with_path(config.clone(), cli.config.clone())?;
 
     if !state.auth.is_enabled() {
         warn!("Control plane authentication is DISABLED (--disable-auth / auth.enabled = false)");
@@ -168,6 +168,40 @@ async fn main() -> anyhow::Result<()> {
             bootstrap_password = %bootstrap_pwd,
             "No admin password configured; generated ephemeral bootstrap password. Set NEURAWAF_ADMIN_PASSWORD in production."
         );
+    }
+
+    #[cfg(unix)]
+    if cli.config.is_some() {
+        let reload_state = state.clone();
+        tokio::spawn(async move {
+            match signal::unix::signal(signal::unix::SignalKind::hangup()) {
+                Ok(mut sighup) => {
+                    while sighup.recv().await.is_some() {
+                        info!("Received SIGHUP; reloading NeuraWAF TOML configuration");
+                        match reload_state.reload_from_file() {
+                            Ok(summary) => {
+                                info!(
+                                    mode = ?summary.mode,
+                                    sites = summary.sites_count,
+                                    path_rate_limits = summary.path_rate_limits_count,
+                                    dlp_enabled = summary.dlp_enabled,
+                                    "SIGHUP configuration hot-reload succeeded"
+                                );
+                            }
+                            Err(err) => {
+                                warn!(
+                                    error = %err,
+                                    "SIGHUP configuration reload rejected; previous live configuration preserved"
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    warn!(error = %err, "Failed registering SIGHUP signal handler");
+                }
+            }
+        });
     }
 
     let router = build_router(state);
