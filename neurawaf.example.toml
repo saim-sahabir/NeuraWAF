@@ -10,6 +10,8 @@ upstream_url = "http://127.0.0.1:3000"
 max_body_bytes = 1048576
 # Upstream request timeout in seconds
 upstream_timeout_secs = 30
+# Trusted proxy IPs/CIDRs permitted to supply X-Forwarded-For (set [] if exposed directly to the internet)
+trusted_proxies = ["127.0.0.1/32", "::1/128"]
 
 [policy]
 # Enforcement mode: "block" or "monitor"
@@ -87,6 +89,18 @@ min_score = 0.70
 cooldown_secs = 60
 # Also alert when an IP exceeds rate limits (429)
 alert_on_rate_limit = false
+
+[security_headers]
+# Automatically inject security hardening headers on proxied responses
+enabled = true
+x_content_type_options = "nosniff"
+x_frame_options = "DENY"
+referrer_policy = "strict-origin-when-cross-origin"
+hsts = "max-age=31536000; includeSubDomains"
+# content_security_policy = "default-src 'self'"
+permissions_policy = "geolocation=(), microphone=(), camera=()"
+# Strip upstream Server and X-Powered-By fingerprinting headers
+strip_server_headers = true
 
 # Optional multi-host virtual-host routing with per-site WAF policy overrides.
 # Exact hostnames take precedence over wildcard patterns (e.g. *.example.com).

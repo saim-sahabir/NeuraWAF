@@ -248,6 +248,10 @@
                   <dt>Transport / Telemetry</dt>
                   <dd class="mono" id="profile-transport">—</dd>
                 </div>
+                <div class="profile-row">
+                  <dt>Trusted Proxies (XFF)</dt>
+                  <dd class="mono" id="profile-trusted-proxies">—</dd>
+                </div>
               </dl>
             </section>
           </div>
@@ -609,42 +613,99 @@
 
             <section class="panel">
               <div class="panel-header">
-                <h2>IP Access Control</h2>
-                <span class="panel-meta">Blocklist takes precedence over allowlist</span>
+                <h2>IP &amp; CIDR Access Control</h2>
+                <span class="panel-meta">Single IPs &amp; IPv4/IPv6 CIDRs · blocklist takes precedence</span>
               </div>
 
               <form id="ip-form" class="ip-add-row">
-                <input type="text" id="input-ip" class="input mono" placeholder="e.g. 203.0.113.42 or 2001:db8::1" required aria-label="IP address" />
+                <input type="text" id="input-ip" class="input mono" placeholder="e.g. 203.0.113.42, 198.51.100.0/24, or 2001:db8::/32" required aria-label="IP address or CIDR subnet" />
                 <select id="select-ip-list" class="select" aria-label="List type">
                   <option value="blocklist">Blocklist</option>
                   <option value="allowlist">Allowlist</option>
                 </select>
-                <button class="btn btn-primary" id="btn-add-ip" type="submit">Add IP</button>
+                <button class="btn btn-primary" id="btn-add-ip" type="submit">Add Entry</button>
               </form>
 
               <div class="ip-columns">
                 <div class="ip-col">
                   <div class="ip-col-head">
-                    <h3>Blocked IPs</h3>
+                    <h3>Blocked IPs / CIDRs</h3>
                     <span class="mono count-pill" id="count-blocklist">0</span>
                   </div>
                   <ul class="ip-list" id="list-blocklist">
-                    <li class="empty-item">No blocked IPs</li>
+                    <li class="empty-item">No blocked entries</li>
                   </ul>
                 </div>
 
                 <div class="ip-col">
                   <div class="ip-col-head">
-                    <h3>Allowed IPs</h3>
+                    <h3>Allowed IPs / CIDRs</h3>
                     <span class="mono count-pill" id="count-allowlist">0</span>
                   </div>
                   <ul class="ip-list" id="list-allowlist">
-                    <li class="empty-item">No allowlisted IPs</li>
+                    <li class="empty-item">No allowlisted entries</li>
                   </ul>
                 </div>
               </div>
             </section>
           </div>
+
+          <section class="panel">
+            <div class="panel-header">
+              <h2>Security Response Headers</h2>
+              <span class="panel-meta">Injected on proxied responses · persisted to SQLite</span>
+            </div>
+
+            <form id="sec-headers-form" class="form-stack">
+              <div class="inline-fields">
+                <label class="toggle-inline" for="sh-enabled">
+                  <input type="checkbox" id="sh-enabled" checked />
+                  <span>Enable automatic security headers</span>
+                </label>
+                <label class="toggle-inline" for="sh-strip-server">
+                  <input type="checkbox" id="sh-strip-server" checked />
+                  <span>Strip upstream Server &amp; X-Powered-By headers</span>
+                </label>
+              </div>
+
+              <div class="inline-fields">
+                <div class="field field-grow">
+                  <label class="field-label" for="sh-xfo">X-Frame-Options</label>
+                  <input type="text" id="sh-xfo" class="input mono" placeholder="DENY or SAMEORIGIN" />
+                </div>
+                <div class="field field-grow">
+                  <label class="field-label" for="sh-xcto">X-Content-Type-Options</label>
+                  <input type="text" id="sh-xcto" class="input mono" placeholder="nosniff" />
+                </div>
+              </div>
+
+              <div class="inline-fields">
+                <div class="field field-grow">
+                  <label class="field-label" for="sh-referrer">Referrer-Policy</label>
+                  <input type="text" id="sh-referrer" class="input mono" placeholder="strict-origin-when-cross-origin" />
+                </div>
+                <div class="field field-grow">
+                  <label class="field-label" for="sh-hsts">Strict-Transport-Security (HSTS)</label>
+                  <input type="text" id="sh-hsts" class="input mono" placeholder="max-age=31536000; includeSubDomains" />
+                </div>
+              </div>
+
+              <div class="inline-fields">
+                <div class="field field-grow">
+                  <label class="field-label" for="sh-csp">Content-Security-Policy (Optional)</label>
+                  <input type="text" id="sh-csp" class="input mono" placeholder="default-src 'self'" />
+                </div>
+                <div class="field field-grow">
+                  <label class="field-label" for="sh-permissions">Permissions-Policy (Optional)</label>
+                  <input type="text" id="sh-permissions" class="input mono" placeholder="geolocation=(), microphone=(), camera=()" />
+                </div>
+              </div>
+
+              <div class="form-actions">
+                <button class="btn btn-primary" id="btn-save-sec-headers" type="submit">Save Security Headers</button>
+              </div>
+            </form>
+          </section>
 
           <section class="panel">
             <div class="panel-header">
