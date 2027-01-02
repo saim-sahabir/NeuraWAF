@@ -6,7 +6,7 @@ use uuid::Uuid;
 #[derive(Debug, Clone)]
 pub struct ResolvedRoute {
     pub site: Option<SiteRoute>,
-    pub upstream_url: String,
+    pub upstream_urls: Vec<String>,
     pub preserve_host: bool,
 }
 
@@ -20,16 +20,21 @@ impl ResolvedRoute {
 }
 
 /// Thread-safe runtime virtual-host router supporting exact hosts, wildcard subdomains,
-/// and per-site WAF policy overrides with fallback to the default upstream backend.
+/// multi-backend upstream pools, and per-site WAF policy overrides with fallback to the default pool.
 pub struct SiteRouter {
-    default_upstream: String,
+    default_upstreams: Vec<String>,
     sites: RwLock<Vec<SiteRoute>>,
 }
 
 impl SiteRouter {
-    pub fn new(default_upstream: String, initial_sites: Vec<SiteRoute>) -> Self {
+    pub fn new(default_upstreams: Vec<String>, initial_sites: Vec<SiteRoute>) -> Self {
+        let cleaned: Vec<String> = default_upstreams
+            .into_iter()
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty())
+            .collect();
         let router = Self {
-            default_upstream,
+            default_upstreams: cleaned,
             sites: RwLock::new(Vec::new()),
         };
         router.load_sites(initial_sites);
@@ -37,7 +42,29 @@ impl SiteRouter {
     }
 
     pub fn default_upstream(&self) -> &str {
-        &self.default_upstream
+        self.default_upstreams
+            .first()
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    pub fn default_upstreams(&self) -> &[String] {
+        &self.default_upstreams
+    }
+
+    /// Collects all unique configured upstream URLs across default pool and enabled virtual hosts.
+    pub fn all_upstream_urls(&self) -> Vec<String> {
+        let mut urls = self.default_upstreams.clone();
+        if let Ok(guard) = self.sites.read() {
+            for site in guard.iter().filter(|s| s.enabled) {
+                for u in site.effective_upstreams() {
+                    if !urls.contains(&u) {
+                        urls.push(u);
+                    }
+                }
+            }
+        }
+        urls
     }
 
     pub fn load_sites(&self, sites: Vec<SiteRoute>) {
@@ -106,7 +133,7 @@ impl SiteRouter {
     }
 
     /// Resolves an incoming HTTP `Host` / `:authority` header to the most specific enabled
-    /// `SiteRoute` (exact match > longest wildcard suffix > default upstream fallback).
+    /// `SiteRoute` (exact match > longest wildcard suffix > default upstream pool fallback).
     pub fn resolve(&self, raw_host: Option<&str>) -> ResolvedRoute {
         let normalized = raw_host.map(normalize_host).unwrap_or_default();
         if !normalized.is_empty() {
@@ -118,8 +145,9 @@ impl SiteRouter {
                     .map(|(_, site)| site.clone());
 
                 if let Some(site) = best {
+                    let upstreams = site.effective_upstreams();
                     return ResolvedRoute {
-                        upstream_url: site.upstream_url.clone(),
+                        upstream_urls: upstreams,
                         preserve_host: site.preserve_host,
                         site: Some(site),
                     };
@@ -129,7 +157,7 @@ impl SiteRouter {
 
         ResolvedRoute {
             site: None,
-            upstream_url: self.default_upstream.clone(),
+            upstream_urls: self.default_upstreams.clone(),
             preserve_host: false,
         }
     }
@@ -137,7 +165,9 @@ impl SiteRouter {
 
 fn normalize_site_fields(site: &mut SiteRoute) {
     site.host = normalize_host(&site.host);
-    site.upstream_url = site.upstream_url.trim().trim_end_matches('/').to_string();
+    let pool = site.effective_upstreams();
+    site.upstream_urls = pool.clone();
+    site.upstream_url = pool.first().cloned().unwrap_or_default();
     site.name = site.name.trim().to_string();
     if site.name.is_empty() {
         site.name = site.host.clone();
@@ -162,6 +192,7 @@ mod tests {
             name: host.to_string(),
             host: host.to_string(),
             upstream_url: upstream.to_string(),
+            upstream_urls: Vec::new(),
             mode: Some(WafMode::Monitor),
             block_threshold: Some(0.5),
             preserve_host: true,
@@ -172,7 +203,7 @@ mod tests {
     #[test]
     fn resolves_exact_wildcard_precedence_and_fallback() {
         let router = SiteRouter::new(
-            "http://127.0.0.1:3000".to_string(),
+            vec!["http://127.0.0.1:3000".to_string()],
             vec![
                 mk_site("SITE-WILD", "*.example.com", "http://127.0.0.1:4001"),
                 mk_site(
@@ -186,26 +217,26 @@ mod tests {
 
         // Exact match wins over wildcards and strips :port
         let exact = router.resolve(Some("V1.API.EXAMPLE.COM:8443"));
-        assert_eq!(exact.upstream_url, "http://127.0.0.1:4003");
+        assert_eq!(exact.upstream_urls, vec!["http://127.0.0.1:4003"]);
         assert_eq!(exact.site_label(), "v1.api.example.com");
 
         // Deeper wildcard wins over broader wildcard
         let deep = router.resolve(Some("v2.api.example.com"));
-        assert_eq!(deep.upstream_url, "http://127.0.0.1:4002");
+        assert_eq!(deep.upstream_urls, vec!["http://127.0.0.1:4002"]);
 
         // Broad wildcard matches sibling subdomain
         let broad = router.resolve(Some("shop.example.com"));
-        assert_eq!(broad.upstream_url, "http://127.0.0.1:4001");
+        assert_eq!(broad.upstream_urls, vec!["http://127.0.0.1:4001"]);
 
         // Apex domain does not match *.example.com -> falls back to default
         let apex = router.resolve(Some("example.com"));
-        assert_eq!(apex.upstream_url, "http://127.0.0.1:3000");
+        assert_eq!(apex.upstream_urls, vec!["http://127.0.0.1:3000"]);
         assert!(apex.site.is_none());
 
         // Disabling exact site falls through to deeper wildcard
         router.set_enabled("SITE-EXACT", false).unwrap();
         let after_disable = router.resolve(Some("v1.api.example.com"));
-        assert_eq!(after_disable.upstream_url, "http://127.0.0.1:4002");
+        assert_eq!(after_disable.upstream_urls, vec!["http://127.0.0.1:4002"]);
 
         // Duplicate host rejected for different ID
         let dup = router.upsert(mk_site(

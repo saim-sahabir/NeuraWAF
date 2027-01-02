@@ -7,6 +7,7 @@ pub mod proxy;
 pub mod rate_limit;
 pub mod sites;
 pub mod tls;
+pub mod upstream;
 
 pub use access_control::{IpAccessControl, IpAccessDecision, IpListsSnapshot};
 pub use alerts::AlertDispatcher;
@@ -16,3 +17,4 @@ pub use proxy::{build_router, AppState};
 pub use rate_limit::{IpRateLimiter, RateLimitStatus};
 pub use sites::{ResolvedRoute, SiteRouter};
 pub use tls::{build_tls_acceptor, serve_tls};
+pub use upstream::{UpstreamHealthSummary, UpstreamPool};

@@ -45,7 +45,7 @@ Client Request
 
 ## Key Features
 
-- **Async Rust Reverse Proxy (`axum` + `tokio` + `reqwest`)**: High-concurrency forwarding with bounded body inspection, graceful shutdown, and **Multi-Host Virtual-Host Routing** (`exact` and `*.wildcard` domains routed to separate upstreams with per-site WAF mode/threshold overrides and `Preserve Host` support).
+- **Async Rust Reverse Proxy (`axum` + `tokio` + `reqwest`)**: High-concurrency forwarding with bounded body inspection, graceful shutdown, **Multi-Host Virtual-Host Routing** (`exact` and `*.wildcard` domains with per-site WAF mode/threshold overrides and `Preserve Host`), and **Health-Checked Multi-Upstream Load Balancing** (lock-free round-robin across backend pools, transparent automatic failover on transport errors, passive recovery cooldowns, optional active HTTP health probes, and `x-neurawaf-upstream` attribution).
 - **Hybrid Detection Engine**:
   - **Deterministic, Prompt-Injection & Custom Rule Engine (`neurawaf-rules`)**: Multi-pass percent-decoding normalization + built-in OWASP signatures (SQLi, XSS, Path Traversal, Command Injection, SSRF, scanners) + **OWASP LLM01 Prompt-Injection Guardrails** (`PROMPT-001`/`PROMPT-002` blocking jailbreaks, system-prompt extraction, and role-delimiter injection) + **hot-reloaded Custom WAF Rules** (`Block`, `Score`, and `Allow` exception actions with size-capped regex validation).
   - **Next-Gen AI Analyzer (`neurawaf-ai`)**:
@@ -54,14 +54,14 @@ Client Request
     - **Adaptive Traffic Baselines**: Per-endpoint Welford streaming mean/variance models (auto-normalizing numeric/UUID/hex path IDs to `:id`) trained exclusively on clean low-risk traffic to flag payload-size and entropy Z-score spikes without baseline poisoning.
     - `openai_compatible`: Hybrid two-stage inspector that escalates borderline/suspicious traffic to any OpenAI-compatible Chat Completions endpoint (OpenAI, Ollama, vLLM, LiteLLM) with timeout protection and automatic fallback.
 - **SQLite Persistence (`neurawaf-storage`)**: Embedded WAL-mode SQLite (`rusqlite` bundled, zero external DB server) persists runtime policies, IP blocklist/allowlist entries, custom rules, virtual-host site routes, and security events across restarts (`--db-path` or `--no-storage`).
-- **Embedded Web Control Panel (`apps/neurawaf-panel`)**: Served directly at `/__neurawaf/` with zero external runtime dependencies:
+- **Embedded Web Control Panel (`apps/neurawaf-panel`)**: Served directly at `/__neurawaf/` with zero external runtime dependencies and a **Real-Time Server-Sent Events (SSE) Telemetry Stream** (`/__neurawaf/api/events/stream`) that pushes every security event instantaneously to the browser:
   - **Sign-In & Session Management**: Built-in administrator login screen backed by `HttpOnly; SameSite=Strict` session cookies, brute-force rate limiting, and one-click sign-out.
-  - **Overview**: Live KPIs, threat category breakdown bars, active protection profile, and recent traffic table with slide-over event inspection drawer.
-  - **Live Events**: Filterable & searchable request telemetry log with matched OWASP/custom rules, AI signals, and one-click client IP blocking.
+  - **Overview**: Live KPIs (updated instantaneously via SSE), threat category breakdown bars, active protection profile, and recent traffic table with slide-over event inspection drawer.
+  - **Live Events**: Real-time streaming, filterable & searchable request telemetry log with matched OWASP/custom rules, AI signals, CSV/JSON audit exports, and one-click client IP blocking.
   - **Custom Rules**: Create, toggle, and delete hot-reloaded regex rules (`Block`, `Score`, `Allow` exception) persisted immediately to SQLite.
   - **AI Defense**: Live view of behavioral IP risk profiles (with one-click reset or block), learned endpoint baselines (active vs learning), and AI defense capability status.
-  - **Sites & Upstreams**: Manage multi-host virtual-host routes (`api.example.com`, `*.staging.example.com`) with dedicated upstream backends and per-site policy overrides persisted to SQLite.
-  - **Policy & Access**: Live runtime tuning of enforcement mode (`block` / `monitor`), block threshold, rule/AI fusion weights, webhook alerts, and IP blocklist/allowlist management with zero restarts.
+  - **Sites & Upstreams**: Manage multi-host virtual-host routes (`api.example.com`, `*.staging.example.com`) with multi-backend round-robin pools, per-site policy overrides, and a live **Upstream Backend Health Pool** monitor table persisted to SQLite.
+  - **Policy & Access**: Live runtime tuning of enforcement mode (`block` / `monitor`), block threshold, rule/AI fusion weights, security response headers, PoW bot challenge, webhook alerts, and IP/CIDR blocklist/allowlist management with zero restarts.
   - **Threat Playground**: Interactive dry-run request workbench (isolated from live behavioral/baseline memory) with OWASP, obfuscation, and LLM Prompt Injection presets plus optional Host override testing.
 - **Edge Hardening (CIDR Subnets, Anti-Spoofing & Security Headers)**:
   - **IPv4/IPv6 CIDR Access Control**: Blocklist and allowlist support both single IPs and CIDR subnets (`198.51.100.0/24`, `2001:db8::/32`) with blocklist precedence and SQLite persistence.
@@ -89,10 +89,12 @@ Client Request
 | `/__neurawaf/prometheus` | `GET` | Protected | Prometheus text exposition format (`0.0.4`) for Grafana / Prometheus |
 | `/__neurawaf/api/overview` | `GET` | Protected | Consolidated snapshot for the Web Control Panel |
 | `/__neurawaf/api/events` | `GET`, `DELETE` | Protected | Query or clear recent security events (`?limit=50&decision=block`) |
+| `/__neurawaf/api/events/stream` | `GET` | Protected | Real-time Server-Sent Events (`text/event-stream`) security telemetry feed |
 | `/__neurawaf/api/events/export` | `GET` | Protected | Download audit report (`?format=csv\|json&limit=1000&decision=block`) |
+| `/__neurawaf/api/upstreams` | `GET` | Protected | Inspect upstream backend pool health, latency, request/error counts |
 | `/__neurawaf/api/rules` | `GET`, `POST` | Protected | List built-in/custom rules or create a new custom regex rule |
 | `/__neurawaf/api/rules/{id}` | `PATCH`, `DELETE` | Protected | Toggle enabled state or delete a custom rule live |
-| `/__neurawaf/api/sites` | `GET`, `POST` | Protected | List or create/update multi-host virtual-host site routes |
+| `/__neurawaf/api/sites` | `GET`, `POST` | Protected | List or create/update multi-host virtual-host site routes & backend pools |
 | `/__neurawaf/api/sites/{id}` | `PATCH`, `DELETE` | Protected | Toggle enabled state or delete a virtual-host site route live |
 | `/__neurawaf/api/ai-intel` | `GET` | Protected | Inspect behavioral IP risk profiles and learned endpoint baselines |
 | `/__neurawaf/api/ai-intel/ip/{ip}` | `DELETE` | Protected | Reset behavioral risk memory for a specific client IP |

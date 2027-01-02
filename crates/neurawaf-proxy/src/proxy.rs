@@ -1,12 +1,14 @@
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::{to_bytes, Body};
 use axum::extract::{ConnectInfo, Path as AxumPath, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Response, StatusCode};
 use axum::middleware::{self, Next};
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
@@ -26,6 +28,9 @@ use neurawaf_rules::RuleError;
 use neurawaf_storage::Storage;
 use serde::Deserialize;
 use serde_json::json;
+use tokio::sync::broadcast;
+use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::StreamExt;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
@@ -36,14 +41,17 @@ use crate::challenge::ChallengeManager;
 use crate::panel;
 use crate::rate_limit::IpRateLimiter;
 use crate::sites::SiteRouter;
+use crate::upstream::{spawn_active_health_checker, UpstreamPool};
 
 const DEFAULT_EVENT_LOG_CAPACITY: usize = 250;
+const SSE_BROADCAST_CAPACITY: usize = 256;
 
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<WafConfig>,
     pub engine: Arc<InspectionEngine>,
     pub sites: Arc<SiteRouter>,
+    pub upstreams: Arc<UpstreamPool>,
     pub rate_limiter: Arc<IpRateLimiter>,
     pub access_control: Arc<IpAccessControl>,
     pub auth: Arc<AuthManager>,
@@ -54,6 +62,7 @@ pub struct AppState {
     pub storage: Option<Arc<Storage>>,
     pub metrics: Arc<MetricsRegistry>,
     pub events: Arc<EventLog>,
+    pub event_tx: broadcast::Sender<SecurityEvent>,
     pub http_client: reqwest::Client,
 }
 
@@ -61,7 +70,8 @@ impl AppState {
     pub fn from_config(config: WafConfig) -> anyhow::Result<Self> {
         config.validate()?;
         let engine = InspectionEngine::new(config.policy.clone(), &config.ai);
-        let sites = SiteRouter::new(config.server.upstream_url.clone(), config.sites.clone());
+        let sites = SiteRouter::new(config.server.effective_upstreams(), config.sites.clone());
+        let upstreams = UpstreamPool::new();
         let rate_limiter = IpRateLimiter::new(&config.rate_limit);
         let access_control = IpAccessControl::new();
         let auth = AuthManager::from_config(&config.auth);
@@ -78,6 +88,7 @@ impl AppState {
             .collect();
         let security_headers = RwLock::new(config.security_headers.clone());
         let events = EventLog::new(DEFAULT_EVENT_LOG_CAPACITY);
+        let (event_tx, _) = broadcast::channel(SSE_BROADCAST_CAPACITY);
 
         let storage = if config.storage.enabled {
             let store = Storage::open(&config.storage.path, config.storage.max_events)?;
@@ -141,6 +152,8 @@ impl AppState {
             None
         };
 
+        upstreams.ensure_registered(&sites.all_upstream_urls());
+
         let http_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(
                 config.server.upstream_timeout_secs.max(1),
@@ -148,10 +161,27 @@ impl AppState {
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
 
+        let sites_arc = Arc::new(sites);
+        let upstreams_arc = Arc::new(upstreams);
+
+        if let Some(ref probe_path) = config.server.health_check_path {
+            let trimmed = probe_path.trim();
+            if !trimmed.is_empty() && tokio::runtime::Handle::try_current().is_ok() {
+                spawn_active_health_checker(
+                    Arc::clone(&upstreams_arc),
+                    Arc::clone(&sites_arc),
+                    trimmed.to_string(),
+                    Duration::from_secs(config.server.health_check_interval_secs.max(2)),
+                    http_client.clone(),
+                );
+            }
+        }
+
         Ok(Self {
             config: Arc::new(config),
             engine: Arc::new(engine),
-            sites: Arc::new(sites),
+            sites: sites_arc,
+            upstreams: upstreams_arc,
             rate_limiter: Arc::new(rate_limiter),
             access_control: Arc::new(access_control),
             auth: Arc::new(auth),
@@ -162,6 +192,7 @@ impl AppState {
             storage,
             metrics: Arc::new(MetricsRegistry::new()),
             events: Arc::new(events),
+            event_tx,
             http_client,
         })
     }
@@ -174,6 +205,7 @@ impl AppState {
         }
         self.alerts
             .notify_if_needed(event.clone(), Arc::clone(&self.metrics));
+        let _ = self.event_tx.send(event.clone());
         self.events.push(event);
     }
 
@@ -195,6 +227,8 @@ pub fn build_router(state: AppState) -> Router {
             get(list_events_handler).delete(clear_events_handler),
         )
         .route("/__neurawaf/api/events/export", get(export_events_handler))
+        .route("/__neurawaf/api/events/stream", get(events_stream_handler))
+        .route("/__neurawaf/api/upstreams", get(list_upstreams_handler))
         .route(
             "/__neurawaf/api/policy",
             get(get_policy_handler).put(update_policy_handler),
@@ -408,6 +442,7 @@ async fn overview_handler(State(state): State<AppState>) -> impl IntoResponse {
         None => json!({ "enabled": false, "path": null }),
     };
 
+    let all_upstreams = state.sites.all_upstream_urls();
     Json(json!({
         "health": {
             "status": "ok",
@@ -416,6 +451,7 @@ async fn overview_handler(State(state): State<AppState>) -> impl IntoResponse {
             "mode": state.engine.mode(),
             "ai_analyzer": state.engine.analyzer_name(),
             "upstream": state.config.server.upstream_url,
+            "default_upstreams": state.sites.default_upstreams(),
             "auth_enabled": state.auth.is_enabled(),
             "tls_enabled": state.config.tls.enabled,
             "trusted_proxies": state.trusted_proxies.as_ref(),
@@ -432,6 +468,7 @@ async fn overview_handler(State(state): State<AppState>) -> impl IntoResponse {
         "builtin_rule_count": state.engine.builtin_rule_count(),
         "custom_rules": state.engine.list_custom_rules(),
         "sites": state.sites.list(),
+        "upstreams": state.upstreams.snapshot(&all_upstreams),
         "ai_intel": state.engine.ai_intel_snapshot(25),
     }))
 }
@@ -444,6 +481,7 @@ async fn prometheus_handler(State(state): State<AppState>) -> Response<Body> {
     let rules = state.engine.list_custom_rules();
     let ips = state.access_control.snapshot();
     let sites = state.sites.list();
+    let upstreams = state.upstreams.snapshot(&state.sites.all_upstream_urls());
     let extras = PrometheusExtras {
         custom_rules_total: rules.len(),
         custom_rules_enabled: rules.iter().filter(|r| r.enabled).count(),
@@ -451,6 +489,8 @@ async fn prometheus_handler(State(state): State<AppState>) -> Response<Body> {
         ip_allowlist_size: ips.allowlist.len(),
         sites_total: sites.len(),
         sites_enabled: sites.iter().filter(|s| s.enabled).count(),
+        upstreams_total: upstreams.len(),
+        upstreams_healthy: upstreams.iter().filter(|u| u.healthy).count(),
     };
     let body = state.metrics.render_prometheus(extras);
     (
@@ -595,6 +635,36 @@ async fn list_events_handler(
 ) -> impl IntoResponse {
     let limit = query.limit.unwrap_or(50);
     Json(state.events.list(limit, query.decision))
+}
+
+async fn events_stream_handler(
+    State(state): State<AppState>,
+) -> Sse<impl tokio_stream::Stream<Item = Result<SseEvent, Infallible>>> {
+    let rx = state.event_tx.subscribe();
+    let initial = tokio_stream::once(Ok::<SseEvent, Infallible>(
+        SseEvent::default()
+            .event("connected")
+            .data(json!({ "status": "connected" }).to_string()),
+    ));
+    let live = BroadcastStream::new(rx).filter_map(|item| match item {
+        Ok(event) => serde_json::to_string(&event).ok().map(|payload| {
+            Ok::<SseEvent, Infallible>(SseEvent::default().event("security_event").data(payload))
+        }),
+        Err(_) => None,
+    });
+    Sse::new(initial.chain(live)).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("ping"),
+    )
+}
+
+async fn list_upstreams_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let all_urls = state.sites.all_upstream_urls();
+    Json(json!({
+        "default_upstreams": state.sites.default_upstreams(),
+        "upstreams": state.upstreams.snapshot(&all_urls),
+    }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1022,6 +1092,7 @@ async fn delete_rule_handler(
 async fn list_sites_handler(State(state): State<AppState>) -> impl IntoResponse {
     Json(json!({
         "default_upstream": state.sites.default_upstream(),
+        "default_upstreams": state.sites.default_upstreams(),
         "sites": state.sites.list(),
     }))
 }
@@ -1032,7 +1103,10 @@ struct CreateSiteRequest {
     #[serde(default)]
     name: String,
     host: String,
+    #[serde(default)]
     upstream_url: String,
+    #[serde(default)]
+    upstream_urls: Vec<String>,
     #[serde(default)]
     mode: Option<WafMode>,
     #[serde(default)]
@@ -1052,6 +1126,7 @@ async fn create_site_handler(
         name: payload.name,
         host: payload.host,
         upstream_url: payload.upstream_url,
+        upstream_urls: payload.upstream_urls,
         mode: payload.mode,
         block_threshold: payload.block_threshold,
         preserve_host: payload.preserve_host,
@@ -1060,6 +1135,9 @@ async fn create_site_handler(
 
     match state.sites.upsert(site) {
         Ok(saved) => {
+            state
+                .upstreams
+                .ensure_registered(&saved.effective_upstreams());
             if let Some(store) = &state.storage {
                 if let Err(err) = store.upsert_site(&saved) {
                     warn!(error = %err, site_id = %saved.id, "Failed persisting site route to SQLite");
@@ -1069,6 +1147,7 @@ async fn create_site_handler(
                 site_id = %saved.id,
                 host = %saved.host,
                 upstream = %saved.upstream_url,
+                backends = saved.effective_upstreams().len(),
                 "Saved virtual-host site route"
             );
             (StatusCode::CREATED, Json(saved)).into_response()
@@ -1477,41 +1556,80 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response<
         }
     };
 
-    // 5. Forward approved request to resolved virtual-host or default upstream origin
-    let upstream_base = resolved.upstream_url.trim_end_matches('/');
+    // 5. Forward approved request across load-balanced upstream pool with automatic failover
     let path_and_query = parts
         .uri
         .path_and_query()
         .map(|pq| pq.as_str())
         .unwrap_or("/");
-    let target_url = format!("{upstream_base}{path_and_query}");
-
     let reqwest_method = reqwest::Method::from_bytes(parts.method.as_str().as_bytes())
         .unwrap_or(reqwest::Method::GET);
-    let mut outbound = state.http_client.request(reqwest_method, &target_url);
 
-    for (name, value) in &parts.headers {
-        let is_host = name.as_str().eq_ignore_ascii_case("host");
-        if !is_hop_by_hop(name.as_str()) && (!is_host || resolved.preserve_host) {
-            outbound = outbound.header(name.as_str(), value.as_bytes());
+    let ordered_backends = state.upstreams.select_ordered(&resolved.upstream_urls);
+    let immediate_trip = ordered_backends.len() > 1;
+    let mut selected_upstream: Option<(String, reqwest::Response)> = None;
+    let mut last_error: Option<(String, String)> = None;
+
+    for backend in &ordered_backends {
+        let upstream_base = backend.trim_end_matches('/');
+        let target_url = format!("{upstream_base}{path_and_query}");
+        let mut outbound = state
+            .http_client
+            .request(reqwest_method.clone(), &target_url);
+
+        for (name, value) in &parts.headers {
+            let is_host = name.as_str().eq_ignore_ascii_case("host");
+            if !is_hop_by_hop(name.as_str()) && (!is_host || resolved.preserve_host) {
+                outbound = outbound.header(name.as_str(), value.as_bytes());
+            }
+        }
+        outbound = outbound
+            .header("x-neurawaf-request-id", &request_id)
+            .header("x-neurawaf-site", &site_label)
+            .header("x-forwarded-for", client_ip.to_string())
+            .body(body_bytes.clone());
+
+        let started = Instant::now();
+        match outbound.send().await {
+            Ok(resp) => {
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                state.upstreams.record_success(upstream_base, elapsed_ms);
+                selected_upstream = Some((upstream_base.to_string(), resp));
+                break;
+            }
+            Err(err) => {
+                let err_msg = err.to_string();
+                state
+                    .upstreams
+                    .record_failure(upstream_base, &err_msg, immediate_trip);
+                warn!(
+                    request_id = %request_id,
+                    site = %site_label,
+                    target_url = %target_url,
+                    error = %err_msg,
+                    "Upstream backend attempt failed; trying next healthy node if available"
+                );
+                last_error = Some((target_url, err_msg));
+            }
         }
     }
-    outbound = outbound
-        .header("x-neurawaf-request-id", &request_id)
-        .header("x-neurawaf-site", &site_label)
-        .header("x-forwarded-for", client_ip.to_string())
-        .body(body_bytes);
 
-    let upstream_resp = match outbound.send().await {
-        Ok(resp) => resp,
-        Err(err) => {
+    let (chosen_backend, upstream_resp) = match selected_upstream {
+        Some(pair) => pair,
+        None => {
             state.metrics.record_upstream_error();
+            let (target_url, err_msg) = last_error.unwrap_or_else(|| {
+                (
+                    "none".to_string(),
+                    "no upstream backends configured".to_string(),
+                )
+            });
             error!(
                 request_id = %request_id,
                 site = %site_label,
                 target_url = %target_url,
-                error = %err,
-                "Failed to forward request to upstream"
+                error = %err_msg,
+                "All upstream backends failed for request"
             );
             let mut resp = (
                 StatusCode::BAD_GATEWAY,
@@ -1587,6 +1705,11 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response<
         decision_label,
         &site_label,
     );
+    if let Ok(up_val) = HeaderValue::from_str(&chosen_backend) {
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static("x-neurawaf-upstream"), up_val);
+    }
     response
 }
 

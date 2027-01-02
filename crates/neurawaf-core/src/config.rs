@@ -42,6 +42,13 @@ pub struct WafConfig {
 pub struct ServerConfig {
     pub listen_addr: String,
     pub upstream_url: String,
+    /// Optional pool of multiple upstream backend URLs for round-robin load balancing & failover.
+    /// When empty, `upstream_url` is used as a single-node backend.
+    pub upstream_urls: Vec<String>,
+    /// Optional active HTTP health-check probe path (e.g. `"/health"`). Disabled when `None`.
+    pub health_check_path: Option<String>,
+    /// Active health-check probe interval in seconds (default 15s).
+    pub health_check_interval_secs: u64,
     pub max_body_bytes: usize,
     pub upstream_timeout_secs: u64,
     /// Trusted upstream proxy IPs/CIDRs permitted to supply `X-Forwarded-For` headers.
@@ -54,10 +61,20 @@ impl Default for ServerConfig {
         Self {
             listen_addr: "0.0.0.0:8080".to_string(),
             upstream_url: "http://127.0.0.1:3000".to_string(),
+            upstream_urls: Vec::new(),
+            health_check_path: None,
+            health_check_interval_secs: 15,
             max_body_bytes: 1024 * 1024, // 1 MiB
             upstream_timeout_secs: 30,
             trusted_proxies: vec!["127.0.0.1/32".to_string(), "::1/128".to_string()],
         }
+    }
+}
+
+impl ServerConfig {
+    /// Returns the normalized list of default upstream backend URLs (multi-backend pool or single fallback).
+    pub fn effective_upstreams(&self) -> Vec<String> {
+        normalize_upstream_pool(&self.upstream_urls, &self.upstream_url)
     }
 }
 
@@ -269,6 +286,8 @@ pub struct SiteRoute {
     pub host: String,
     /// Target upstream origin URL (e.g. `http://127.0.0.1:4001`).
     pub upstream_url: String,
+    /// Optional multi-backend upstream pool for round-robin load balancing & automatic failover.
+    pub upstream_urls: Vec<String>,
     /// Optional per-site enforcement mode override; inherits global policy mode when omitted.
     pub mode: Option<WafMode>,
     /// Optional per-site block threshold override (0.0 - 1.0); inherits global threshold when omitted.
@@ -286,6 +305,7 @@ impl Default for SiteRoute {
             name: String::new(),
             host: String::new(),
             upstream_url: String::new(),
+            upstream_urls: Vec::new(),
             mode: None,
             block_threshold: None,
             preserve_host: true,
@@ -295,7 +315,12 @@ impl Default for SiteRoute {
 }
 
 impl SiteRoute {
-    /// Validates this site route's hostname, upstream URL, and optional policy overrides.
+    /// Returns the normalized upstream backend pool for this site.
+    pub fn effective_upstreams(&self) -> Vec<String> {
+        normalize_upstream_pool(&self.upstream_urls, &self.upstream_url)
+    }
+
+    /// Validates this site route's hostname, upstream URLs, and optional policy overrides.
     pub fn validate(&self) -> Result<(), ConfigError> {
         let host = normalize_host(&self.host);
         if host.is_empty() || host == "*" || host == "*." {
@@ -317,12 +342,18 @@ impl SiteRoute {
                 self.host
             )));
         }
-        let upstream = self.upstream_url.trim();
-        if !upstream.starts_with("http://") && !upstream.starts_with("https://") {
-            return Err(ConfigError::Validation(format!(
-                "site.upstream_url '{}' must start with http:// or https://",
-                self.upstream_url
-            )));
+        let upstreams = self.effective_upstreams();
+        if upstreams.is_empty() {
+            return Err(ConfigError::Validation(
+                "site must specify at least one upstream_url or upstream_urls entry".to_string(),
+            ));
+        }
+        for upstream in &upstreams {
+            if !upstream.starts_with("http://") && !upstream.starts_with("https://") {
+                return Err(ConfigError::Validation(format!(
+                    "site upstream URL '{upstream}' must start with http:// or https://"
+                )));
+            }
         }
         if let Some(th) = self.block_threshold {
             if !(0.0..=1.0).contains(&th) {
@@ -366,6 +397,23 @@ impl SiteRoute {
         }
         None
     }
+}
+
+pub(crate) fn normalize_upstream_pool(pool: &[String], fallback: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in pool {
+        let cleaned = raw.trim().trim_end_matches('/').to_string();
+        if !cleaned.is_empty() && !out.contains(&cleaned) {
+            out.push(cleaned);
+        }
+    }
+    if out.is_empty() {
+        let cleaned = fallback.trim().trim_end_matches('/').to_string();
+        if !cleaned.is_empty() {
+            out.push(cleaned);
+        }
+    }
+    out
 }
 
 /// Normalizes an HTTP `Host` header or site pattern by stripping whitespace, optional `:port`,
@@ -526,10 +574,18 @@ impl WafConfig {
                     .to_string(),
             ));
         }
-        if self.server.upstream_url.trim().is_empty() {
+        let default_upstreams = self.server.effective_upstreams();
+        if default_upstreams.is_empty() {
             return Err(ConfigError::Validation(
-                "server.upstream_url cannot be empty".to_string(),
+                "server.upstream_url (or server.upstream_urls) cannot be empty".to_string(),
             ));
+        }
+        for url in &default_upstreams {
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                return Err(ConfigError::Validation(format!(
+                    "server upstream URL '{url}' must start with http:// or https://"
+                )));
+            }
         }
         for raw_proxy in &self.server.trusted_proxies {
             IpEntry::parse(raw_proxy).map_err(|err| {

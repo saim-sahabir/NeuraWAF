@@ -154,6 +154,7 @@ impl Storage {
                 name TEXT NOT NULL,
                 host TEXT NOT NULL,
                 upstream_url TEXT NOT NULL,
+                upstream_urls_json TEXT NOT NULL DEFAULT '[]',
                 mode TEXT,
                 block_threshold REAL,
                 preserve_host INTEGER NOT NULL,
@@ -174,6 +175,11 @@ impl Storage {
             );
             ",
         )?;
+        // Backward-compatible migration for existing SQLite databases created before multi-upstream pools.
+        let _ = conn.execute(
+            "ALTER TABLE sites ADD COLUMN upstream_urls_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        );
         Ok(())
     }
 
@@ -535,27 +541,30 @@ impl Storage {
     pub fn list_sites(&self) -> Result<Vec<SiteRoute>, StorageError> {
         let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
         let mut stmt = conn.prepare(
-            "SELECT id, name, host, upstream_url, mode, block_threshold, preserve_host, enabled
+            "SELECT id, name, host, upstream_url, upstream_urls_json, mode, block_threshold, preserve_host, enabled
              FROM sites
              ORDER BY host ASC",
         )?;
         let rows = stmt.query_map([], |r| {
-            let mode_opt: Option<String> = r.get(4)?;
+            let urls_json: String = r.get(4)?;
+            let upstream_urls: Vec<String> = serde_json::from_str(&urls_json).unwrap_or_default();
+            let mode_opt: Option<String> = r.get(5)?;
             let mode = mode_opt.and_then(|s| match s.as_str() {
                 "block" => Some(WafMode::Block),
                 "monitor" => Some(WafMode::Monitor),
                 _ => None,
             });
-            let block_threshold = r.get::<_, Option<f64>>(5)?.map(|v| v as f32);
+            let block_threshold = r.get::<_, Option<f64>>(6)?.map(|v| v as f32);
             Ok(SiteRoute {
                 id: r.get(0)?,
                 name: r.get(1)?,
                 host: r.get(2)?,
                 upstream_url: r.get(3)?,
+                upstream_urls,
                 mode,
                 block_threshold,
-                preserve_host: r.get::<_, i64>(6)? != 0,
-                enabled: r.get::<_, i64>(7)? != 0,
+                preserve_host: r.get::<_, i64>(7)? != 0,
+                enabled: r.get::<_, i64>(8)? != 0,
             })
         })?;
 
@@ -572,14 +581,16 @@ impl Storage {
             WafMode::Block => "block",
             WafMode::Monitor => "monitor",
         });
+        let urls_json = serde_json::to_string(&site.upstream_urls)?;
         conn.execute(
             "INSERT INTO sites (
-                id, name, host, upstream_url, mode, block_threshold, preserve_host, enabled, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                id, name, host, upstream_url, upstream_urls_json, mode, block_threshold, preserve_host, enabled, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(id) DO UPDATE SET
                name = excluded.name,
                host = excluded.host,
                upstream_url = excluded.upstream_url,
+               upstream_urls_json = excluded.upstream_urls_json,
                mode = excluded.mode,
                block_threshold = excluded.block_threshold,
                preserve_host = excluded.preserve_host,
@@ -590,6 +601,7 @@ impl Storage {
                 site.name,
                 site.host,
                 site.upstream_url,
+                urls_json,
                 mode_opt,
                 site.block_threshold.map(f64::from),
                 if site.preserve_host { 1i64 } else { 0i64 },
@@ -761,6 +773,10 @@ mod tests {
             name: "Public API".to_string(),
             host: "api.example.com".to_string(),
             upstream_url: "http://127.0.0.1:4001".to_string(),
+            upstream_urls: vec![
+                "http://127.0.0.1:4001".to_string(),
+                "http://127.0.0.1:4002".to_string(),
+            ],
             mode: Some(WafMode::Monitor),
             block_threshold: Some(0.55),
             preserve_host: true,
@@ -770,6 +786,7 @@ mod tests {
         let sites = store.list_sites().unwrap();
         assert_eq!(sites.len(), 1);
         assert_eq!(sites[0].host, "api.example.com");
+        assert_eq!(sites[0].upstream_urls.len(), 2);
         assert_eq!(sites[0].mode, Some(WafMode::Monitor));
         assert!((sites[0].block_threshold.unwrap() - 0.55).abs() < 0.001);
         assert!(store.delete_site("SITE-001").unwrap());
