@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use dashmap::DashMap;
 use serde::Serialize;
 
+use crate::config::DlpAction;
 use crate::models::{Decision, ThreatCategory, Verdict};
 
 #[derive(Default)]
@@ -18,6 +19,9 @@ pub struct MetricsRegistry {
     upstream_errors: AtomicU64,
     alerts_sent: AtomicU64,
     alerts_failed: AtomicU64,
+    dlp_redactions: AtomicU64,
+    dlp_blocks: AtomicU64,
+    dlp_monitored: AtomicU64,
     total_inspection_latency_us: AtomicU64,
     categories: DashMap<ThreatCategory, u64>,
 }
@@ -33,6 +37,9 @@ pub struct MetricsSnapshot {
     pub upstream_errors: u64,
     pub alerts_sent: u64,
     pub alerts_failed: u64,
+    pub dlp_redactions: u64,
+    pub dlp_blocks: u64,
+    pub dlp_monitored: u64,
     pub avg_inspection_latency_us: f64,
     pub threats_by_category: HashMap<ThreatCategory, u64>,
 }
@@ -47,6 +54,8 @@ pub struct PrometheusExtras {
     pub sites_enabled: usize,
     pub upstreams_total: usize,
     pub upstreams_healthy: usize,
+    pub path_rate_limits_total: usize,
+    pub path_rate_limits_enabled: usize,
 }
 
 impl MetricsRegistry {
@@ -75,6 +84,20 @@ impl MetricsRegistry {
 
     pub fn record_alert_failed(&self) {
         self.alerts_failed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_dlp(&self, action: DlpAction) {
+        match action {
+            DlpAction::Redact => {
+                self.dlp_redactions.fetch_add(1, Ordering::Relaxed);
+            }
+            DlpAction::Block => {
+                self.dlp_blocks.fetch_add(1, Ordering::Relaxed);
+            }
+            DlpAction::Monitor => {
+                self.dlp_monitored.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 
     pub fn record_verdict(&self, verdict: &Verdict) {
@@ -139,6 +162,9 @@ impl MetricsRegistry {
             upstream_errors: self.upstream_errors.load(Ordering::Relaxed),
             alerts_sent: self.alerts_sent.load(Ordering::Relaxed),
             alerts_failed: self.alerts_failed.load(Ordering::Relaxed),
+            dlp_redactions: self.dlp_redactions.load(Ordering::Relaxed),
+            dlp_blocks: self.dlp_blocks.load(Ordering::Relaxed),
+            dlp_monitored: self.dlp_monitored.load(Ordering::Relaxed),
             avg_inspection_latency_us: avg_latency,
             threats_by_category,
         }
@@ -313,6 +339,49 @@ impl MetricsRegistry {
             out,
             "neurawaf_upstreams_healthy {}",
             extras.upstreams_healthy
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP neurawaf_dlp_events_total Outbound response DLP detections partitioned by action."
+        );
+        let _ = writeln!(out, "# TYPE neurawaf_dlp_events_total counter");
+        let _ = writeln!(
+            out,
+            "neurawaf_dlp_events_total{{action=\"redact\"}} {}",
+            snap.dlp_redactions
+        );
+        let _ = writeln!(
+            out,
+            "neurawaf_dlp_events_total{{action=\"block\"}} {}",
+            snap.dlp_blocks
+        );
+        let _ = writeln!(
+            out,
+            "neurawaf_dlp_events_total{{action=\"monitor\"}} {}",
+            snap.dlp_monitored
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP neurawaf_path_rate_limits_total Total configured per-path rate-limit rules."
+        );
+        let _ = writeln!(out, "# TYPE neurawaf_path_rate_limits_total gauge");
+        let _ = writeln!(
+            out,
+            "neurawaf_path_rate_limits_total {}",
+            extras.path_rate_limits_total
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP neurawaf_path_rate_limits_enabled Currently active per-path rate-limit rules."
+        );
+        let _ = writeln!(out, "# TYPE neurawaf_path_rate_limits_enabled gauge");
+        let _ = writeln!(
+            out,
+            "neurawaf_path_rate_limits_enabled {}",
+            extras.path_rate_limits_enabled
         );
 
         out

@@ -840,6 +840,100 @@
               </div>
             </form>
           </section>
+
+          <section class="panel">
+            <div class="panel-header">
+              <h2>Outbound Response DLP (Data Leak Prevention)</h2>
+              <span class="mono panel-meta" id="dlp-stats-meta">0 redacted · 0 blocked · 0 monitored</span>
+            </div>
+
+            <form id="dlp-form" class="form-stack">
+              <div class="inline-fields">
+                <label class="toggle-inline" for="dlp-enabled">
+                  <input type="checkbox" id="dlp-enabled" />
+                  <span>Enable outbound response body inspection</span>
+                </label>
+
+                <div class="field field-sm" style="width: 210px;">
+                  <label class="field-label" for="dlp-action">Leak Action</label>
+                  <select id="dlp-action" class="select">
+                    <option value="redact">Redact In-Place</option>
+                    <option value="block">Block Response (502)</option>
+                    <option value="monitor">Monitor Only</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="inline-fields" style="flex-wrap: wrap;">
+                <label class="toggle-inline" for="dlp-cc">
+                  <input type="checkbox" id="dlp-cc" checked />
+                  <span>Credit Cards (Luhn)</span>
+                </label>
+                <label class="toggle-inline" for="dlp-secrets">
+                  <input type="checkbox" id="dlp-secrets" checked />
+                  <span>API Keys &amp; JWTs</span>
+                </label>
+                <label class="toggle-inline" for="dlp-pem">
+                  <input type="checkbox" id="dlp-pem" checked />
+                  <span>Private PEM Keys</span>
+                </label>
+                <label class="toggle-inline" for="dlp-ssn">
+                  <input type="checkbox" id="dlp-ssn" checked />
+                  <span>US SSNs</span>
+                </label>
+                <label class="toggle-inline" for="dlp-stacks">
+                  <input type="checkbox" id="dlp-stacks" checked />
+                  <span>Stack Traces &amp; SQL Errors</span>
+                </label>
+              </div>
+
+              <div class="form-actions">
+                <button class="btn btn-primary" id="btn-save-dlp" type="submit">Save DLP Settings</button>
+              </div>
+            </form>
+          </section>
+
+          <section class="panel">
+            <div class="panel-header">
+              <h2>Per-Path Rate-Limit Rules</h2>
+              <span class="mono panel-meta" id="path-rl-meta">0 active rules · longest prefix wins</span>
+            </div>
+
+            <form id="path-rl-form" class="form-stack" style="margin-bottom: 14px;">
+              <div class="inline-fields">
+                <div class="field field-grow">
+                  <label class="field-label" for="prl-name">Rule Name</label>
+                  <input type="text" id="prl-name" class="input" placeholder="e.g. Login Brute-Force Guard" required />
+                </div>
+                <div class="field field-grow">
+                  <label class="field-label" for="prl-prefix">Path Prefix</label>
+                  <input type="text" id="prl-prefix" class="input mono" placeholder="/api/auth" required />
+                </div>
+                <div class="field field-sm" style="width: 150px;">
+                  <label class="field-label" for="prl-methods">Methods (Optional)</label>
+                  <input type="text" id="prl-methods" class="input mono" placeholder="POST, PUT" />
+                </div>
+              </div>
+
+              <div class="inline-fields">
+                <div class="field field-sm" style="width: 160px;">
+                  <label class="field-label" for="prl-limit">Max Requests</label>
+                  <input type="number" id="prl-limit" class="input mono" min="1" max="100000" value="10" required />
+                </div>
+                <div class="field field-sm" style="width: 160px;">
+                  <label class="field-label" for="prl-window">Window (sec)</label>
+                  <input type="number" id="prl-window" class="input mono" min="1" max="86400" value="60" required />
+                </div>
+                <div class="form-actions" style="align-self: flex-end;">
+                  <button class="btn btn-primary" id="btn-add-prl" type="submit">Add Path Limit</button>
+                </div>
+              </div>
+            </form>
+
+            <div class="rules-list" id="path-rl-list">
+              <p class="empty-state">No per-path rate-limit rules configured yet. Global per-IP rate limiting applies.</p>
+            </div>
+          </section>
         </section>
 
         <!-- VIEW 4: THREAT PLAYGROUND -->

@@ -1731,3 +1731,221 @@ async fn sse_event_stream_and_load_balanced_failover() {
         "expected live security_event in SSE stream, got: {received}"
     );
 }
+
+#[tokio::test]
+async fn response_dlp_and_path_rate_limits_end_to_end() {
+    let pan = ["4111", "1111", "1111", "1111"].join("-");
+    let aws = format!("{}IOSFODNN7EXAMPLE", "AKIA");
+    let pem = format!(
+        "{}BEGIN PRIVATE KEY{}\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\n{}END PRIVATE KEY{}",
+        "-----", "-----", "-----", "-----"
+    );
+    let leak_payload = json!({
+        "card": pan,
+        "aws": aws,
+        "pem": pem,
+        "safe": "ok"
+    });
+
+    let leak_body_clone = leak_payload.clone();
+    let app = Router::new()
+        .route(
+            "/api/leak",
+            axum::routing::get(move || {
+                let body = leak_body_clone.clone();
+                async move { axum::Json(body) }
+            }),
+        )
+        .fallback(|| async { axum::Json(json!({ "status": "ok" })) });
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let waf_addr = spawn_waf(config_with_auth_disabled(upstream_addr)).await;
+    let client = reqwest::Client::new();
+
+    // 1. Create a per-path rate limit rule via API (POST /api/login -> 2 req / 60s)
+    let created_rl: Value = client
+        .post(format!("http://{waf_addr}/__neurawaf/api/rate-limits"))
+        .json(&json!({
+            "id": "RL-LOGIN-TEST",
+            "name": "Login Brute-Force Guard",
+            "path_prefix": "/api/login",
+            "methods": ["POST"],
+            "requests_per_window": 2,
+            "window_secs": 60,
+            "enabled": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created_rl["id"], "RL-LOGIN-TEST");
+
+    let client_ip = "198.51.100.77";
+    for _ in 0..2 {
+        let resp = client
+            .post(format!("http://{waf_addr}/api/login"))
+            .header("x-forwarded-for", client_ip)
+            .json(&json!({ "user": "alice" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    }
+
+    // 3rd POST /api/login triggers 429 with x-neurawaf-ratelimit-rule
+    let limited = client
+        .post(format!("http://{waf_addr}/api/login"))
+        .header("x-forwarded-for", client_ip)
+        .json(&json!({ "user": "alice" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(limited.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        limited
+            .headers()
+            .get("x-neurawaf-ratelimit-rule")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "RL-LOGIN-TEST"
+    );
+
+    // Unmatched endpoint GET /api/public remains unaffected
+    let public_ok = client
+        .get(format!("http://{waf_addr}/api/public"))
+        .header("x-forwarded-for", client_ip)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(public_ok.status(), reqwest::StatusCode::OK);
+
+    // Disabling the path rate-limit rule immediately restores POST /api/login
+    let patched = client
+        .patch(format!(
+            "http://{waf_addr}/__neurawaf/api/rate-limits/RL-LOGIN-TEST"
+        ))
+        .json(&json!({ "enabled": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patched.status(), reqwest::StatusCode::OK);
+
+    let after_disable = client
+        .post(format!("http://{waf_addr}/api/login"))
+        .header("x-forwarded-for", client_ip)
+        .json(&json!({ "user": "alice" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_disable.status(), reqwest::StatusCode::OK);
+
+    // 2. Enable Outbound Response DLP in Redact mode
+    let dlp_update = client
+        .put(format!("http://{waf_addr}/__neurawaf/api/dlp"))
+        .json(&json!({
+            "enabled": true,
+            "action": "redact",
+            "max_inspect_bytes": 524288,
+            "detect_credit_cards": true,
+            "detect_secrets": true,
+            "detect_private_keys": true,
+            "detect_ssn": true,
+            "detect_stack_traces": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dlp_update.status(), reqwest::StatusCode::OK);
+
+    let redacted_resp = client
+        .get(format!("http://{waf_addr}/api/leak"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(redacted_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        redacted_resp
+            .headers()
+            .get("x-neurawaf-dlp")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "redacted"
+    );
+    let findings_hdr = redacted_resp
+        .headers()
+        .get("x-neurawaf-dlp-findings")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(findings_hdr.contains("credit_card"));
+    assert!(findings_hdr.contains("secret_key"));
+    assert!(findings_hdr.contains("private_key"));
+
+    let redacted_body: Value = redacted_resp.json().await.unwrap();
+    assert_eq!(redacted_body["card"], "[REDACTED:CREDIT_CARD]");
+    assert_eq!(redacted_body["aws"], "[REDACTED:SECRET_KEY]");
+    assert_eq!(redacted_body["pem"], "[REDACTED:PRIVATE_KEY]");
+    assert_eq!(redacted_body["safe"], "ok");
+
+    // 3. Switch Outbound Response DLP live to Block mode -> 502 with zero leaked bytes
+    let dlp_block_cfg = client
+        .put(format!("http://{waf_addr}/__neurawaf/api/dlp"))
+        .json(&json!({
+            "enabled": true,
+            "action": "block",
+            "max_inspect_bytes": 524288,
+            "detect_credit_cards": true,
+            "detect_secrets": true,
+            "detect_private_keys": true,
+            "detect_ssn": true,
+            "detect_stack_traces": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dlp_block_cfg.status(), reqwest::StatusCode::OK);
+
+    let blocked_resp = client
+        .get(format!("http://{waf_addr}/api/leak"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked_resp.status(), reqwest::StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        blocked_resp
+            .headers()
+            .get("x-neurawaf-dlp")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "blocked"
+    );
+    let blocked_text = blocked_resp.text().await.unwrap();
+    assert!(blocked_text.contains("dlp_blocked_by_neurawaf"));
+    assert!(!blocked_text.contains(&pan));
+    assert!(!blocked_text.contains(&aws));
+
+    // 4. Verify Prometheus exposes DLP event counters and path rate-limit gauges
+    let prom_text = client
+        .get(format!("http://{waf_addr}/__neurawaf/prometheus"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(prom_text.contains(r#"neurawaf_dlp_events_total{action="redact"} 1"#));
+    assert!(prom_text.contains(r#"neurawaf_dlp_events_total{action="block"} 1"#));
+    assert!(prom_text.contains("neurawaf_path_rate_limits_total 1"));
+    assert!(prom_text.contains("neurawaf_path_rate_limits_enabled 0"));
+}
