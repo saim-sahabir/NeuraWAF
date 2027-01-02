@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use neurawaf_core::config::{
-    AlertFormat, AlertsConfig, PolicyConfig, SecurityHeadersConfig, SiteRoute, WafMode,
+    AlertFormat, AlertsConfig, ChallengeConfig, PolicyConfig, SecurityHeadersConfig, SiteRoute,
+    WafMode,
 };
 use neurawaf_core::events::SecurityEvent;
 use neurawaf_core::models::{
@@ -161,6 +162,12 @@ impl Storage {
             );
 
             CREATE TABLE IF NOT EXISTS security_headers_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                config_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS challenge_config (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 config_json TEXT NOT NULL,
                 updated_at TEXT NOT NULL
@@ -632,6 +639,35 @@ impl Storage {
         )?;
         Ok(())
     }
+
+    pub fn load_challenge_config(&self) -> Result<Option<ChallengeConfig>, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT config_json FROM challenge_config WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(json_str) => Ok(Some(serde_json::from_str(&json_str)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn save_challenge_config(&self, cfg: &ChallengeConfig) -> Result<(), StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let json_str = serde_json::to_string(cfg)?;
+        conn.execute(
+            "INSERT INTO challenge_config (id, config_json, updated_at)
+             VALUES (1, ?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET
+               config_json = excluded.config_json,
+               updated_at = excluded.updated_at",
+            params![json_str, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
 }
 
 fn enum_snake_str<T: serde::Serialize>(val: &T) -> Result<String, StorageError> {
@@ -685,6 +721,19 @@ mod tests {
             loaded_sh.content_security_policy.as_deref(),
             Some("default-src 'self'")
         );
+
+        // Bot PoW challenge config
+        let ch = ChallengeConfig {
+            enabled: true,
+            min_score: 0.40,
+            difficulty_bits: 14,
+            cookie_ttl_secs: 900,
+        };
+        store.save_challenge_config(&ch).unwrap();
+        let loaded_ch = store.load_challenge_config().unwrap().unwrap();
+        assert!(loaded_ch.enabled);
+        assert_eq!(loaded_ch.difficulty_bits, 14);
+        assert_eq!(loaded_ch.cookie_ttl_secs, 900);
 
         // Custom rules
         let rule = CustomRule {

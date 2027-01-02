@@ -12,7 +12,8 @@ use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use neurawaf_core::config::{
-    AlertsConfig, PolicyConfig, SecurityHeadersConfig, SiteRoute, WafConfig, WafMode,
+    AlertsConfig, ChallengeConfig, PolicyConfig, SecurityHeadersConfig, SiteRoute, WafConfig,
+    WafMode,
 };
 use neurawaf_core::events::{EventLog, SecurityEvent};
 use neurawaf_core::metrics::{MetricsRegistry, PrometheusExtras};
@@ -31,6 +32,7 @@ use uuid::Uuid;
 use crate::access_control::{IpAccessControl, IpAccessDecision};
 use crate::alerts::AlertDispatcher;
 use crate::auth::{AuthManager, LoginError};
+use crate::challenge::ChallengeManager;
 use crate::panel;
 use crate::rate_limit::IpRateLimiter;
 use crate::sites::SiteRouter;
@@ -46,6 +48,7 @@ pub struct AppState {
     pub access_control: Arc<IpAccessControl>,
     pub auth: Arc<AuthManager>,
     pub alerts: Arc<AlertDispatcher>,
+    pub challenge: Arc<ChallengeManager>,
     pub trusted_proxies: Arc<Vec<IpEntry>>,
     pub security_headers: Arc<RwLock<SecurityHeadersConfig>>,
     pub storage: Option<Arc<Storage>>,
@@ -63,6 +66,10 @@ impl AppState {
         let access_control = IpAccessControl::new();
         let auth = AuthManager::from_config(&config.auth);
         let alerts = AlertDispatcher::new(config.alerts.clone());
+        let challenge = ChallengeManager::new(
+            config.challenge.clone(),
+            config.auth.secure_cookie || config.tls.enabled,
+        );
         let trusted_proxies: Vec<IpEntry> = config
             .server
             .trusted_proxies
@@ -89,6 +96,10 @@ impl AppState {
                         *guard = saved_headers;
                     }
                 }
+            }
+
+            if let Some(saved_challenge) = store.load_challenge_config()? {
+                let _ = challenge.update_config(saved_challenge);
             }
 
             let saved_ips = store.load_ip_lists()?;
@@ -145,6 +156,7 @@ impl AppState {
             access_control: Arc::new(access_control),
             auth: Arc::new(auth),
             alerts: Arc::new(alerts),
+            challenge: Arc::new(challenge),
             trusted_proxies: Arc::new(trusted_proxies),
             security_headers: Arc::new(security_headers),
             storage,
@@ -182,6 +194,7 @@ pub fn build_router(state: AppState) -> Router {
             "/__neurawaf/api/events",
             get(list_events_handler).delete(clear_events_handler),
         )
+        .route("/__neurawaf/api/events/export", get(export_events_handler))
         .route(
             "/__neurawaf/api/policy",
             get(get_policy_handler).put(update_policy_handler),
@@ -189,6 +202,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/__neurawaf/api/security-headers",
             get(get_security_headers_handler).put(update_security_headers_handler),
+        )
+        .route(
+            "/__neurawaf/api/challenge",
+            get(get_challenge_handler).put(update_challenge_handler),
         )
         .route(
             "/__neurawaf/api/ip-lists",
@@ -234,8 +251,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/__neurawaf/", get(panel::serve_index))
         .route("/__neurawaf/styles.css", get(panel::serve_styles))
         .route("/__neurawaf/app.js", get(panel::serve_app_js))
-        // Public liveness probe & authentication endpoints
+        // Public liveness probe, browser PoW verification & authentication endpoints
         .route("/__neurawaf/health", get(health_handler))
+        .route(
+            "/__neurawaf/challenge/verify",
+            post(challenge_verify_handler),
+        )
         .route("/__neurawaf/api/auth/status", get(auth_status_handler))
         .route("/__neurawaf/api/auth/login", post(auth_login_handler))
         .route("/__neurawaf/api/auth/logout", post(auth_logout_handler))
@@ -404,6 +425,7 @@ async fn overview_handler(State(state): State<AppState>) -> impl IntoResponse {
         "events": state.events.list(100, None),
         "policy": state.engine.policy(),
         "security_headers": state.security_headers_snapshot(),
+        "challenge": state.challenge.config(),
         "alerts": state.alerts.config(),
         "rate_limit": state.config.rate_limit,
         "ip_lists": state.access_control.snapshot(),
@@ -480,6 +502,87 @@ async fn test_alert_handler(State(state): State<AppState>) -> Response<Body> {
     }
 }
 
+async fn get_challenge_handler(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.challenge.config())
+}
+
+async fn update_challenge_handler(
+    State(state): State<AppState>,
+    Json(next_cfg): Json<ChallengeConfig>,
+) -> Response<Body> {
+    match state.challenge.update_config(next_cfg) {
+        Ok(updated) => {
+            if let Some(store) = &state.storage {
+                if let Err(err) = store.save_challenge_config(&updated) {
+                    warn!(error = %err, "Failed persisting bot challenge config to SQLite");
+                }
+            }
+            info!(
+                enabled = updated.enabled,
+                min_score = updated.min_score,
+                difficulty_bits = updated.difficulty_bits,
+                "Updated bot Proof-of-Work challenge configuration"
+            );
+            (StatusCode::OK, Json(updated)).into_response()
+        }
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ChallengeVerifyPayload {
+    token: String,
+    solution: String,
+}
+
+async fn challenge_verify_handler(State(state): State<AppState>, req: Request) -> Response<Body> {
+    let client_ip = extract_client_ip(&req, &state.trusted_proxies);
+    let body_bytes = match to_bytes(req.into_body(), 4 * 1024).await {
+        Ok(b) => b,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "verified": false, "error": "invalid_challenge_payload" })),
+            )
+                .into_response();
+        }
+    };
+    let payload: ChallengeVerifyPayload = match serde_json::from_slice(&body_bytes) {
+        Ok(p) => p,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "verified": false, "error": "invalid_challenge_payload" })),
+            )
+                .into_response();
+        }
+    };
+
+    match state
+        .challenge
+        .verify_solution(client_ip, &payload.token, &payload.solution)
+    {
+        Ok(cookie_val) => {
+            info!(client_ip = %client_ip, "Client passed SHA-256 Proof-of-Work bot challenge");
+            let mut resp = (StatusCode::OK, Json(json!({ "verified": true }))).into_response();
+            if let Ok(val) =
+                HeaderValue::from_str(&state.challenge.build_clearance_cookie(&cookie_val))
+            {
+                resp.headers_mut().insert(header::SET_COOKIE, val);
+            }
+            resp
+        }
+        Err(reason) => {
+            warn!(client_ip = %client_ip, reason, "Bot Proof-of-Work challenge verification failed");
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "verified": false, "error": reason })),
+            )
+                .into_response()
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct EventsQuery {
     limit: Option<usize>,
@@ -492,6 +595,129 @@ async fn list_events_handler(
 ) -> impl IntoResponse {
     let limit = query.limit.unwrap_or(50);
     Json(state.events.list(limit, query.decision))
+}
+
+#[derive(Debug, Deserialize)]
+struct ExportEventsQuery {
+    format: Option<String>,
+    limit: Option<usize>,
+    decision: Option<Decision>,
+}
+
+async fn export_events_handler(
+    State(state): State<AppState>,
+    Query(query): Query<ExportEventsQuery>,
+) -> Response<Body> {
+    let limit = query.limit.unwrap_or(1_000).clamp(1, 10_000);
+    let mut events = if let Some(store) = &state.storage {
+        store
+            .load_recent_events(limit)
+            .unwrap_or_else(|_| state.events.list(limit, None))
+    } else {
+        state.events.list(limit, None)
+    };
+    if let Some(dec) = query.decision {
+        events.retain(|e| e.decision == dec);
+    }
+
+    let fmt = query
+        .format
+        .as_deref()
+        .unwrap_or("csv")
+        .trim()
+        .to_ascii_lowercase();
+
+    if fmt == "json" {
+        let report = json!({
+            "service": "neurawaf",
+            "exported_at": Utc::now().to_rfc3339(),
+            "count": events.len(),
+            "events": events,
+        });
+        let body = serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string());
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "application/json; charset=utf-8"),
+                (
+                    header::CONTENT_DISPOSITION,
+                    "attachment; filename=\"neurawaf-audit-events.json\"",
+                ),
+            ],
+            body,
+        )
+            .into_response();
+    }
+
+    let mut csv = String::from(
+        "timestamp,request_id,client_ip,method,path,query,decision,combined_score,rule_score,ai_score,matched_rules,ai_signals,latency_us,ai_reasoning\n",
+    );
+    for ev in &events {
+        let rules = ev
+            .findings
+            .iter()
+            .map(|f| f.rule_id.as_str())
+            .collect::<Vec<_>>()
+            .join("|");
+        let signals = ev.ai_signals.join("|");
+        let dec = match ev.decision {
+            Decision::Allow => "allow",
+            Decision::MonitorFlag => "monitor_flag",
+            Decision::Challenged => "challenged",
+            Decision::Block => "block",
+            Decision::RateLimited => "rate_limited",
+        };
+        let row = [
+            csv_cell(&ev.timestamp.to_rfc3339()),
+            csv_cell(&ev.request_id),
+            csv_cell(&ev.client_ip.to_string()),
+            csv_cell(&ev.method),
+            csv_cell(&ev.path),
+            csv_cell(ev.query.as_deref().unwrap_or("")),
+            csv_cell(dec),
+            format!("{:.3}", ev.combined_score),
+            format!("{:.3}", ev.rule_score),
+            format!("{:.3}", ev.ai_score),
+            csv_cell(&rules),
+            csv_cell(&signals),
+            ev.latency_us.to_string(),
+            csv_cell(&ev.ai_reasoning),
+        ];
+        csv.push_str(&row.join(","));
+        csv.push('\n');
+    }
+
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"neurawaf-audit-events.csv\"",
+            ),
+        ],
+        csv,
+    )
+        .into_response()
+}
+
+/// Escapes an RFC 4180 CSV field and neutralizes spreadsheet formula injection (`=`, `+`, `-`, `@`).
+fn csv_cell(raw: &str) -> String {
+    let trimmed_start = raw.trim_start();
+    let needs_formula_guard = trimmed_start
+        .chars()
+        .next()
+        .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@'));
+    let guarded = if needs_formula_guard {
+        format!("'{raw}")
+    } else {
+        raw.to_string()
+    };
+    if guarded.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", guarded.replace('"', "\"\""))
+    } else {
+        guarded
+    }
 }
 
 async fn clear_events_handler(State(state): State<AppState>) -> impl IntoResponse {
@@ -1101,20 +1327,92 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response<
             body_str,
         );
 
-        let policy_override = resolved
+        let effective_policy = resolved
             .site
             .as_ref()
             .map(|s| s.effective_policy(&state.engine.policy()));
+        let effective_threshold = effective_policy
+            .as_ref()
+            .map(|p| p.block_threshold)
+            .unwrap_or_else(|| state.engine.policy().block_threshold);
 
         // 4. Hybrid rule + AI threat inspection (respecting per-site policy overrides)
-        let verdict = state
+        let mut verdict = state
             .engine
-            .inspect_with_policy(&inspection_req, policy_override, true)
+            .inspect_with_policy(&inspection_req, effective_policy, true)
             .await;
+
+        // 4b. Optional interactive SHA-256 Proof-of-Work bot challenge for non-rule AI/behavioral risk
+        let challenge_cfg = state.challenge.config();
+        let deterministic_rule_block = verdict.rule_score >= effective_threshold
+            || verdict.findings.iter().any(|f| f.severity >= 0.95);
+        if challenge_cfg.enabled
+            && !deterministic_rule_block
+            && verdict.combined_score >= challenge_cfg.min_score
+        {
+            if state
+                .challenge
+                .has_valid_clearance(&parts.headers, client_ip)
+            {
+                if verdict.decision == Decision::Block {
+                    verdict.decision = Decision::Allow;
+                }
+            } else {
+                verdict.decision = Decision::Challenged;
+            }
+        }
+
         state.metrics.record_verdict(&verdict);
         state.record_event(SecurityEvent::from_verdict(&inspection_req, &verdict));
 
         match verdict.decision {
+            Decision::Challenged => {
+                let issued = state.challenge.issue_challenge(client_ip);
+                let redirect_target = parts
+                    .uri
+                    .path_and_query()
+                    .map(|pq| pq.as_str())
+                    .unwrap_or("/");
+                let html = state.challenge.render_challenge_html(
+                    &issued,
+                    redirect_target,
+                    &verdict.request_id,
+                );
+                warn!(
+                    request_id = %verdict.request_id,
+                    client_ip = %client_ip,
+                    site = %site_label,
+                    combined_score = verdict.combined_score,
+                    difficulty_bits = issued.difficulty_bits,
+                    "Issued SHA-256 Proof-of-Work bot challenge"
+                );
+                let mut resp = (
+                    StatusCode::FORBIDDEN,
+                    [
+                        (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                        (header::CACHE_CONTROL, "no-store"),
+                    ],
+                    html,
+                )
+                    .into_response();
+                if let Ok(tok) = HeaderValue::from_str(&issued.token) {
+                    resp.headers_mut()
+                        .insert(HeaderName::from_static("x-neurawaf-challenge-token"), tok);
+                }
+                if let Ok(diff) = HeaderValue::from_str(&issued.difficulty_bits.to_string()) {
+                    resp.headers_mut().insert(
+                        HeaderName::from_static("x-neurawaf-challenge-difficulty"),
+                        diff,
+                    );
+                }
+                attach_waf_headers(
+                    resp.headers_mut(),
+                    &verdict.request_id,
+                    "challenged",
+                    &site_label,
+                );
+                return resp;
+            }
             Decision::Block => {
                 warn!(
                     request_id = %verdict.request_id,

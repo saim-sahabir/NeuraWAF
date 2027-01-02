@@ -59,7 +59,7 @@ impl AlertDispatcher {
         let should_alert = match event.decision {
             Decision::Block | Decision::MonitorFlag => event.combined_score >= cfg.min_score,
             Decision::RateLimited => cfg.alert_on_rate_limit,
-            Decision::Allow => false,
+            Decision::Allow | Decision::Challenged => false,
         };
         if !should_alert {
             return;
@@ -154,6 +154,7 @@ pub fn format_payload(format: AlertFormat, event: &SecurityEvent) -> Value {
     let decision_str = match event.decision {
         Decision::Block => "BLOCKED",
         Decision::MonitorFlag => "MONITOR_FLAG",
+        Decision::Challenged => "CHALLENGED",
         Decision::RateLimited => "RATE_LIMITED",
         Decision::Allow => "ALLOW",
     };
@@ -222,7 +223,9 @@ pub fn format_payload(format: AlertFormat, event: &SecurityEvent) -> Value {
         AlertFormat::Discord => {
             let color = match event.decision {
                 Decision::Block => 0xDC2626_u32,
-                Decision::MonitorFlag | Decision::RateLimited => 0xD97706_u32,
+                Decision::MonitorFlag | Decision::Challenged | Decision::RateLimited => {
+                    0xD97706_u32
+                }
                 Decision::Allow => 0x059669_u32,
             };
             json!({

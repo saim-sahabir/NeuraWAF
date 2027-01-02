@@ -67,6 +67,8 @@ Client Request
   - **IPv4/IPv6 CIDR Access Control**: Blocklist and allowlist support both single IPs and CIDR subnets (`198.51.100.0/24`, `2001:db8::/32`) with blocklist precedence and SQLite persistence.
   - **Trusted Proxy Validation (`server.trusted_proxies`)**: Prevents `X-Forwarded-For` IP spoofing by only trusting forwarded chains from configured proxy CIDRs using right-to-left hop resolution.
   - **Automatic Security Response Headers**: Live-configurable `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `HSTS`, `Content-Security-Policy`, and `Permissions-Policy`, plus automatic stripping of upstream `Server` and `X-Powered-By` headers.
+  - **Interactive SHA-256 Proof-of-Work Bot Challenge**: Stateless HMAC-signed browser verification page using WebCrypto `SHA-256` for suspicious AI/behavioral traffic (without bypassing deterministic OWASP block rules), issuing IP-bound `HttpOnly` clearance cookies.
+  - **Audit Report Exports & Pre-Built Grafana Dashboard**: One-click CSV (formula-injection safe) and JSON security event exports plus a pre-provisioned Grafana dashboard in `docker-compose.yml`.
 - **Control Plane Authentication (Secure by Default)**:
   - Protects `/__neurawaf/metrics` and all `/__neurawaf/api/*` endpoints using constant-time credential verification (`subtle`).
   - Supports **Session Cookies** (UI login), **Bearer API Tokens** (`NEURAWAF_API_TOKEN` for automation/CI), and **HTTP Basic Auth**.
@@ -79,6 +81,7 @@ Client Request
 | --- | --- | --- | --- |
 | `/__neurawaf/` | `GET` | Public shell | Embedded Web Control Panel UI (renders Sign-In when unauthenticated) |
 | `/__neurawaf/health` | `GET` | Public | Liveness probe (`status`, `version`, `auth_enabled`, `storage_enabled`) |
+| `/__neurawaf/challenge/verify` | `POST` | Public | Verify SHA-256 Proof-of-Work solution and issue IP-bound clearance cookie |
 | `/__neurawaf/api/auth/status` | `GET` | Public | Check auth enforcement and current session state |
 | `/__neurawaf/api/auth/login` | `POST` | Public (rate limited) | Authenticate with username/password and set `HttpOnly` session cookie |
 | `/__neurawaf/api/auth/logout` | `POST` | Public | Revoke active session token and clear cookie |
@@ -86,6 +89,7 @@ Client Request
 | `/__neurawaf/prometheus` | `GET` | Protected | Prometheus text exposition format (`0.0.4`) for Grafana / Prometheus |
 | `/__neurawaf/api/overview` | `GET` | Protected | Consolidated snapshot for the Web Control Panel |
 | `/__neurawaf/api/events` | `GET`, `DELETE` | Protected | Query or clear recent security events (`?limit=50&decision=block`) |
+| `/__neurawaf/api/events/export` | `GET` | Protected | Download audit report (`?format=csv\|json&limit=1000&decision=block`) |
 | `/__neurawaf/api/rules` | `GET`, `POST` | Protected | List built-in/custom rules or create a new custom regex rule |
 | `/__neurawaf/api/rules/{id}` | `PATCH`, `DELETE` | Protected | Toggle enabled state or delete a custom rule live |
 | `/__neurawaf/api/sites` | `GET`, `POST` | Protected | List or create/update multi-host virtual-host site routes |
@@ -94,6 +98,7 @@ Client Request
 | `/__neurawaf/api/ai-intel/ip/{ip}` | `DELETE` | Protected | Reset behavioral risk memory for a specific client IP |
 | `/__neurawaf/api/policy` | `GET`, `PUT` | Protected | Inspect or update enforcement mode, threshold, and weights live |
 | `/__neurawaf/api/security-headers` | `GET`, `PUT` | Protected | Inspect or update automatic Security Response Headers live |
+| `/__neurawaf/api/challenge` | `GET`, `PUT` | Protected | Inspect or update SHA-256 Proof-of-Work bot challenge settings live |
 | `/__neurawaf/api/alerts` | `GET`, `PUT` | Protected | Inspect or update webhook alerting (Slack, Discord, Generic JSON) |
 | `/__neurawaf/api/alerts/test` | `POST` | Protected | Send a synchronous test webhook alert to verify delivery |
 | `/__neurawaf/api/ip-lists` | `GET`, `POST`, `DELETE` | Protected | Manage runtime IP and CIDR blocklist/allowlist entries |
@@ -118,7 +123,7 @@ Supports HTTP/1.1 + HTTP/2 ALPN and automatically enables `Secure` session cooki
 
 Pass `--webhook-url` / `NEURAWAF_WEBHOOK_URL` and `--webhook-format slack|discord|generic`, or configure & test live from **Policy & Access → Webhook Alerting** in the Web Control Panel.
 
-### Docker Compose Stack (NeuraWAF + SQLite + Prometheus)
+### Docker Compose Stack (NeuraWAF + SQLite + Prometheus + Grafana)
 
 ```bash
 cp deploy/.env.example .env
@@ -126,6 +131,7 @@ docker compose up -d --build
 ```
 
 - Web Control Panel: `http://127.0.0.1:8080/__neurawaf/`
+- Grafana (pre-provisioned **NeuraWAF — AI Security & Edge Telemetry** dashboard): `http://127.0.0.1:3001`
 - Prometheus UI (scraping `/__neurawaf/prometheus` with Bearer token): `http://127.0.0.1:9090`
 
 ## Quick Start
