@@ -129,6 +129,8 @@
     alertsDirty: false,
     secHeadersDirty: false,
     challengeDirty: false,
+    dlpDirty: false,
+    pathRateLimits: [],
     authEnabled: true,
     authenticated: false,
     username: null,
@@ -1075,6 +1077,104 @@
     state.alertsDirty = false;
   }
 
+  function syncDlpForm(dlp) {
+    if (!dlp) return;
+    $("dlp-enabled").checked = Boolean(dlp.enabled);
+    $("dlp-action").value = dlp.action || "redact";
+    $("dlp-cc").checked = Boolean(dlp.detect_credit_cards);
+    $("dlp-secrets").checked = Boolean(dlp.detect_secrets);
+    $("dlp-pem").checked = Boolean(dlp.detect_private_keys);
+    $("dlp-ssn").checked = Boolean(dlp.detect_ssn);
+    $("dlp-stacks").checked = Boolean(dlp.detect_stack_traces);
+    state.dlpDirty = false;
+  }
+
+  function renderPathRateLimits(rules) {
+    state.pathRateLimits = Array.isArray(rules) ? rules : [];
+    const activeCount = state.pathRateLimits.filter((r) => r.enabled).length;
+    const metaEl = $("path-rl-meta");
+    if (metaEl) {
+      metaEl.textContent = `${activeCount}/${state.pathRateLimits.length} active rules · longest prefix wins`;
+    }
+
+    const container = $("path-rl-list");
+    if (!container) return;
+    container.replaceChildren();
+
+    if (state.pathRateLimits.length === 0) {
+      container.appendChild(
+        el("p", "empty-state", "No per-path rate-limit rules configured yet. Global per-IP rate limiting applies.")
+      );
+      return;
+    }
+
+    state.pathRateLimits.forEach((rule) => {
+      const card = el("div", rule.enabled ? "rule-card" : "rule-card is-disabled");
+
+      const head = el("div", "rule-card-head");
+      const titleGroup = el("div", "rule-title-group");
+      titleGroup.appendChild(el("span", "rule-name", rule.name || rule.path_prefix));
+      titleGroup.appendChild(el("span", "mono rule-id", rule.id));
+      head.appendChild(titleGroup);
+      head.appendChild(
+        el("span", rule.enabled ? "badge badge-allow" : "badge badge-ratelimit", rule.enabled ? "Active" : "Paused")
+      );
+      card.appendChild(head);
+
+      const methodLabel =
+        Array.isArray(rule.methods) && rule.methods.length > 0 ? rule.methods.join(", ") : "ALL";
+      card.appendChild(
+        el(
+          "div",
+          "mono rule-pattern",
+          `${methodLabel}  ${rule.path_prefix}  →  ${rule.requests_per_window} req / ${rule.window_secs}s`
+        )
+      );
+
+      const foot = el("div", "rule-card-foot");
+      const tags = el("div", "rule-meta-tags");
+      tags.appendChild(el("span", "signal-tag", `limit=${rule.requests_per_window}`));
+      tags.appendChild(el("span", "signal-tag", `window=${rule.window_secs}s`));
+      foot.appendChild(tags);
+
+      const actions = el("div", "rule-actions");
+      const toggleBtn = el("button", "btn btn-secondary btn-xs", rule.enabled ? "Disable" : "Enable");
+      toggleBtn.type = "button";
+      toggleBtn.addEventListener("click", async () => {
+        try {
+          await apiFetch(`/__neurawaf/api/rate-limits/${encodeURIComponent(rule.id)}`, {
+            method: "PATCH",
+            body: JSON.stringify({ enabled: !rule.enabled }),
+          });
+          showToast(`${rule.enabled ? "Disabled" : "Enabled"} rate limit ${rule.id}`);
+          refreshAll(false);
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+      actions.appendChild(toggleBtn);
+
+      const delBtn = el("button", "ip-remove-btn", "Delete");
+      delBtn.type = "button";
+      delBtn.addEventListener("click", async () => {
+        try {
+          await apiFetch(`/__neurawaf/api/rate-limits/${encodeURIComponent(rule.id)}`, {
+            method: "DELETE",
+          });
+          showToast(`Deleted rate limit ${rule.id}`);
+          refreshAll(false);
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+      actions.appendChild(delBtn);
+
+      foot.appendChild(actions);
+      card.appendChild(foot);
+      container.appendChild(card);
+    });
+  }
+
   async function refreshAll(forcePolicySync = false) {
     try {
       const snapshot = await apiFetch("/__neurawaf/api/overview");
@@ -1091,6 +1191,10 @@
         ? `SQLite (${storage.path || "neurawaf.db"})`
         : "In-Memory";
       $("alerts-delivery-stats").textContent = `${Number(metrics.alerts_sent || 0)} sent · ${Number(metrics.alerts_failed || 0)} failed`;
+      const dlpMeta = $("dlp-stats-meta");
+      if (dlpMeta) {
+        dlpMeta.textContent = `${Number(metrics.dlp_redactions || 0)} redacted · ${Number(metrics.dlp_blocks || 0)} blocked · ${Number(metrics.dlp_monitored || 0)} monitored`;
+      }
 
       state.events = Array.isArray(snapshot.events) ? snapshot.events : [];
       renderHealthAndProfile(health, policyPayload, ipLists);
@@ -1100,6 +1204,7 @@
       renderCustomRules(snapshot.custom_rules, snapshot.builtin_rule_count);
       renderSites(snapshot.sites, health.upstream, health.default_upstreams);
       renderUpstreams(snapshot.upstreams);
+      renderPathRateLimits(snapshot.path_rate_limits);
       renderAiIntel(snapshot.ai_intel);
       if (forcePolicySync || !state.policyDirty) {
         syncPolicyForm(policyPayload.policy);
@@ -1112,6 +1217,9 @@
       }
       if (forcePolicySync || !state.alertsDirty) {
         syncAlertsForm(snapshot.alerts);
+      }
+      if (forcePolicySync || !state.dlpDirty) {
+        syncDlpForm(snapshot.dlp);
       }
     } catch (err) {
       if (err && err.status === 401) return;
@@ -1501,6 +1609,67 @@
       try {
         await apiFetch("/__neurawaf/api/alerts/test", { method: "POST" });
         showToast("Test webhook alert delivered");
+        refreshAll(false);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+
+    // Outbound Response DLP form
+    ["dlp-enabled", "dlp-action", "dlp-cc", "dlp-secrets", "dlp-pem", "dlp-ssn", "dlp-stacks"].forEach((id) => {
+      $(id).addEventListener("change", () => {
+        state.dlpDirty = true;
+      });
+    });
+
+    $("dlp-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const payload = {
+        enabled: $("dlp-enabled").checked,
+        action: $("dlp-action").value,
+        max_inspect_bytes: 524288,
+        detect_credit_cards: $("dlp-cc").checked,
+        detect_secrets: $("dlp-secrets").checked,
+        detect_private_keys: $("dlp-pem").checked,
+        detect_ssn: $("dlp-ssn").checked,
+        detect_stack_traces: $("dlp-stacks").checked,
+      };
+      try {
+        const updated = await apiFetch("/__neurawaf/api/dlp", {
+          method: "PUT",
+          body: JSON.stringify(payload),
+        });
+        syncDlpForm(updated);
+        showToast("Outbound response DLP settings saved");
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+
+    // Per-Path Rate-Limit Rules form
+    $("path-rl-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const methods = $("prl-methods")
+        .value.split(/[,\s]+/)
+        .map((m) => m.trim().toUpperCase())
+        .filter(Boolean);
+      const payload = {
+        name: $("prl-name").value.trim(),
+        path_prefix: $("prl-prefix").value.trim(),
+        methods,
+        requests_per_window: Math.max(1, Number($("prl-limit").value || 10)),
+        window_secs: Math.max(1, Number($("prl-window").value || 60)),
+        enabled: true,
+      };
+      try {
+        const created = await apiFetch("/__neurawaf/api/rate-limits", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        $("prl-name").value = "";
+        $("prl-prefix").value = "";
+        $("prl-methods").value = "";
+        showToast(`Added path rate limit ${created.id}`);
         refreshAll(false);
       } catch (err) {
         showToast(err.message, true);

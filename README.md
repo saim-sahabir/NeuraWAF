@@ -68,12 +68,13 @@ Client Request
   - **Trusted Proxy Validation (`server.trusted_proxies`)**: Prevents `X-Forwarded-For` IP spoofing by only trusting forwarded chains from configured proxy CIDRs using right-to-left hop resolution.
   - **Automatic Security Response Headers**: Live-configurable `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `HSTS`, `Content-Security-Policy`, and `Permissions-Policy`, plus automatic stripping of upstream `Server` and `X-Powered-By` headers.
   - **Interactive SHA-256 Proof-of-Work Bot Challenge**: Stateless HMAC-signed browser verification page using WebCrypto `SHA-256` for suspicious AI/behavioral traffic (without bypassing deterministic OWASP block rules), issuing IP-bound `HttpOnly` clearance cookies.
+  - **Outbound Response DLP (Data Leak Prevention)**: Inspects text/JSON/HTML upstream responses for accidental leaks of Luhn-validated credit cards, cloud/API secrets & JWTs (AWS, GitHub, OpenAI/Stripe, Slack), PEM private keys, US SSNs, and stack traces/SQL errors with `Redact` (in-place masking), `Block` (502), or `Monitor` actions.
   - **Audit Report Exports & Pre-Built Grafana Dashboard**: One-click CSV (formula-injection safe) and JSON security event exports plus a pre-provisioned Grafana dashboard in `docker-compose.yml`.
 - **Control Plane Authentication (Secure by Default)**:
   - Protects `/__neurawaf/metrics` and all `/__neurawaf/api/*` endpoints using constant-time credential verification (`subtle`).
   - Supports **Session Cookies** (UI login), **Bearer API Tokens** (`NEURAWAF_API_TOKEN` for automation/CI), and **HTTP Basic Auth**.
   - Generates a one-time CSPRNG bootstrap password at startup if `NEURAWAF_ADMIN_PASSWORD` is unset.
-- **Per-IP Sliding-Window Rate Limiter**: Lock-free concurrent rate limiting (`dashmap`) returning `429 Too Many Requests` with `Retry-After`.
+- **Global & Per-Path Sliding-Window Rate Limiter**: Lock-free concurrent rate limiting (`dashmap`) supporting both global per-IP limits and hot-reloaded per-path / per-method rules (longest `path_prefix` match wins, persisted in SQLite) returning `429 Too Many Requests` with `Retry-After` and `x-neurawaf-ratelimit-rule`.
 
 ## Control Plane Endpoints
 
@@ -101,6 +102,9 @@ Client Request
 | `/__neurawaf/api/policy` | `GET`, `PUT` | Protected | Inspect or update enforcement mode, threshold, and weights live |
 | `/__neurawaf/api/security-headers` | `GET`, `PUT` | Protected | Inspect or update automatic Security Response Headers live |
 | `/__neurawaf/api/challenge` | `GET`, `PUT` | Protected | Inspect or update SHA-256 Proof-of-Work bot challenge settings live |
+| `/__neurawaf/api/dlp` | `GET`, `PUT` | Protected | Inspect or update Outbound Response DLP detectors and action (`redact` / `block` / `monitor`) |
+| `/__neurawaf/api/rate-limits` | `GET`, `POST` | Protected | List or create/update hot-reloaded per-path / per-method rate-limit rules |
+| `/__neurawaf/api/rate-limits/{id}` | `PATCH`, `DELETE` | Protected | Toggle enabled state or delete a per-path rate-limit rule live |
 | `/__neurawaf/api/alerts` | `GET`, `PUT` | Protected | Inspect or update webhook alerting (Slack, Discord, Generic JSON) |
 | `/__neurawaf/api/alerts/test` | `POST` | Protected | Send a synchronous test webhook alert to verify delivery |
 | `/__neurawaf/api/ip-lists` | `GET`, `POST`, `DELETE` | Protected | Manage runtime IP and CIDR blocklist/allowlist entries |

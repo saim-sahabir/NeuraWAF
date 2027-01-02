@@ -14,8 +14,8 @@ use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use neurawaf_core::config::{
-    AlertsConfig, ChallengeConfig, PolicyConfig, SecurityHeadersConfig, SiteRoute, WafConfig,
-    WafMode,
+    AlertsConfig, ChallengeConfig, DlpAction, DlpConfig, PathRateLimitRule, PolicyConfig,
+    SecurityHeadersConfig, SiteRoute, WafConfig, WafMode,
 };
 use neurawaf_core::events::{EventLog, SecurityEvent};
 use neurawaf_core::metrics::{MetricsRegistry, PrometheusExtras};
@@ -38,8 +38,9 @@ use crate::access_control::{IpAccessControl, IpAccessDecision};
 use crate::alerts::AlertDispatcher;
 use crate::auth::{AuthManager, LoginError};
 use crate::challenge::ChallengeManager;
+use crate::dlp::DlpInspector;
 use crate::panel;
-use crate::rate_limit::IpRateLimiter;
+use crate::rate_limit::{IpRateLimiter, PathRateLimiter};
 use crate::sites::SiteRouter;
 use crate::upstream::{spawn_active_health_checker, UpstreamPool};
 
@@ -53,10 +54,12 @@ pub struct AppState {
     pub sites: Arc<SiteRouter>,
     pub upstreams: Arc<UpstreamPool>,
     pub rate_limiter: Arc<IpRateLimiter>,
+    pub path_rate_limiter: Arc<PathRateLimiter>,
     pub access_control: Arc<IpAccessControl>,
     pub auth: Arc<AuthManager>,
     pub alerts: Arc<AlertDispatcher>,
     pub challenge: Arc<ChallengeManager>,
+    pub dlp: Arc<DlpInspector>,
     pub trusted_proxies: Arc<Vec<IpEntry>>,
     pub security_headers: Arc<RwLock<SecurityHeadersConfig>>,
     pub storage: Option<Arc<Storage>>,
@@ -73,6 +76,7 @@ impl AppState {
         let sites = SiteRouter::new(config.server.effective_upstreams(), config.sites.clone());
         let upstreams = UpstreamPool::new();
         let rate_limiter = IpRateLimiter::new(&config.rate_limit);
+        let path_rate_limiter = PathRateLimiter::new(config.path_rate_limits.clone());
         let access_control = IpAccessControl::new();
         let auth = AuthManager::from_config(&config.auth);
         let alerts = AlertDispatcher::new(config.alerts.clone());
@@ -80,6 +84,7 @@ impl AppState {
             config.challenge.clone(),
             config.auth.secure_cookie || config.tls.enabled,
         );
+        let dlp = DlpInspector::new(config.dlp.clone());
         let trusted_proxies: Vec<IpEntry> = config
             .server
             .trusted_proxies
@@ -111,6 +116,21 @@ impl AppState {
 
             if let Some(saved_challenge) = store.load_challenge_config()? {
                 let _ = challenge.update_config(saved_challenge);
+            }
+
+            if let Some(saved_dlp) = store.load_dlp_config()? {
+                let _ = dlp.update_config(saved_dlp);
+            }
+
+            let saved_path_rls = store.list_path_rate_limits()?;
+            if !saved_path_rls.is_empty() {
+                for rule in saved_path_rls {
+                    let _ = path_rate_limiter.upsert(rule);
+                }
+            } else if !config.path_rate_limits.is_empty() {
+                for rule in path_rate_limiter.list() {
+                    let _ = store.upsert_path_rate_limit(&rule);
+                }
             }
 
             let saved_ips = store.load_ip_lists()?;
@@ -183,10 +203,12 @@ impl AppState {
             sites: sites_arc,
             upstreams: upstreams_arc,
             rate_limiter: Arc::new(rate_limiter),
+            path_rate_limiter: Arc::new(path_rate_limiter),
             access_control: Arc::new(access_control),
             auth: Arc::new(auth),
             alerts: Arc::new(alerts),
             challenge: Arc::new(challenge),
+            dlp: Arc::new(dlp),
             trusted_proxies: Arc::new(trusted_proxies),
             security_headers: Arc::new(security_headers),
             storage,
@@ -240,6 +262,18 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/__neurawaf/api/challenge",
             get(get_challenge_handler).put(update_challenge_handler),
+        )
+        .route(
+            "/__neurawaf/api/dlp",
+            get(get_dlp_handler).put(update_dlp_handler),
+        )
+        .route(
+            "/__neurawaf/api/rate-limits",
+            get(list_rate_limits_handler).post(create_rate_limit_handler),
+        )
+        .route(
+            "/__neurawaf/api/rate-limits/{id}",
+            patch(patch_rate_limit_handler).delete(delete_rate_limit_handler),
         )
         .route(
             "/__neurawaf/api/ip-lists",
@@ -462,8 +496,10 @@ async fn overview_handler(State(state): State<AppState>) -> impl IntoResponse {
         "policy": state.engine.policy(),
         "security_headers": state.security_headers_snapshot(),
         "challenge": state.challenge.config(),
+        "dlp": state.dlp.config(),
         "alerts": state.alerts.config(),
         "rate_limit": state.config.rate_limit,
+        "path_rate_limits": state.path_rate_limiter.list(),
         "ip_lists": state.access_control.snapshot(),
         "builtin_rule_count": state.engine.builtin_rule_count(),
         "custom_rules": state.engine.list_custom_rules(),
@@ -482,6 +518,7 @@ async fn prometheus_handler(State(state): State<AppState>) -> Response<Body> {
     let ips = state.access_control.snapshot();
     let sites = state.sites.list();
     let upstreams = state.upstreams.snapshot(&state.sites.all_upstream_urls());
+    let path_rls = state.path_rate_limiter.list();
     let extras = PrometheusExtras {
         custom_rules_total: rules.len(),
         custom_rules_enabled: rules.iter().filter(|r| r.enabled).count(),
@@ -491,6 +528,8 @@ async fn prometheus_handler(State(state): State<AppState>) -> Response<Body> {
         sites_enabled: sites.iter().filter(|s| s.enabled).count(),
         upstreams_total: upstreams.len(),
         upstreams_healthy: upstreams.iter().filter(|u| u.healthy).count(),
+        path_rate_limits_total: path_rls.len(),
+        path_rate_limits_enabled: path_rls.iter().filter(|r| r.enabled).count(),
     };
     let body = state.metrics.render_prometheus(extras);
     (
@@ -567,6 +606,130 @@ async fn update_challenge_handler(
         }
         Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
     }
+}
+
+async fn get_dlp_handler(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.dlp.config())
+}
+
+async fn update_dlp_handler(
+    State(state): State<AppState>,
+    Json(next_cfg): Json<DlpConfig>,
+) -> Response<Body> {
+    match state.dlp.update_config(next_cfg) {
+        Ok(updated) => {
+            if let Some(store) = &state.storage {
+                if let Err(err) = store.save_dlp_config(&updated) {
+                    warn!(error = %err, "Failed persisting DLP config to SQLite");
+                }
+            }
+            info!(
+                enabled = updated.enabled,
+                action = ?updated.action,
+                "Updated outbound response DLP configuration"
+            );
+            (StatusCode::OK, Json(updated)).into_response()
+        }
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+    }
+}
+
+async fn list_rate_limits_handler(State(state): State<AppState>) -> impl IntoResponse {
+    Json(json!({
+        "global": state.config.rate_limit,
+        "rules": state.path_rate_limiter.list(),
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateRateLimitRequest {
+    id: Option<String>,
+    #[serde(default)]
+    name: String,
+    path_prefix: String,
+    #[serde(default)]
+    methods: Vec<String>,
+    requests_per_window: u32,
+    window_secs: u64,
+    #[serde(default = "default_true")]
+    enabled: bool,
+}
+
+async fn create_rate_limit_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<CreateRateLimitRequest>,
+) -> Response<Body> {
+    let rule = PathRateLimitRule {
+        id: payload.id.unwrap_or_default(),
+        name: payload.name,
+        path_prefix: payload.path_prefix,
+        methods: payload.methods,
+        requests_per_window: payload.requests_per_window,
+        window_secs: payload.window_secs,
+        enabled: payload.enabled,
+    };
+
+    match state.path_rate_limiter.upsert(rule) {
+        Ok(saved) => {
+            if let Some(store) = &state.storage {
+                if let Err(err) = store.upsert_path_rate_limit(&saved) {
+                    warn!(error = %err, rule_id = %saved.id, "Failed persisting path rate-limit rule to SQLite");
+                }
+            }
+            info!(
+                rule_id = %saved.id,
+                path_prefix = %saved.path_prefix,
+                limit = saved.requests_per_window,
+                window_secs = saved.window_secs,
+                "Saved per-path rate-limit rule"
+            );
+            (StatusCode::CREATED, Json(saved)).into_response()
+        }
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct PatchRateLimitRequest {
+    enabled: bool,
+}
+
+async fn patch_rate_limit_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(payload): Json<PatchRateLimitRequest>,
+) -> Response<Body> {
+    match state.path_rate_limiter.set_enabled(&id, payload.enabled) {
+        Ok(updated) => {
+            if let Some(store) = &state.storage {
+                if let Err(err) = store.upsert_path_rate_limit(&updated) {
+                    warn!(error = %err, rule_id = %updated.id, "Failed updating path rate-limit rule in SQLite");
+                }
+            }
+            (StatusCode::OK, Json(updated)).into_response()
+        }
+        Err(err) => (StatusCode::NOT_FOUND, Json(json!({ "error": err }))).into_response(),
+    }
+}
+
+async fn delete_rate_limit_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response<Body> {
+    if !state.path_rate_limiter.delete(&id) {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("rate-limit rule '{id}' not found") })),
+        )
+            .into_response();
+    }
+    if let Some(store) = &state.storage {
+        if let Err(err) = store.delete_path_rate_limit(&id) {
+            warn!(error = %err, rule_id = %id, "Failed deleting path rate-limit rule from SQLite");
+        }
+    }
+    info!(rule_id = %id, "Deleted per-path rate-limit rule");
+    (StatusCode::OK, Json(json!({ "deleted": true, "id": id }))).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -1316,8 +1479,60 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response<
         return resp;
     }
 
-    // 2. Sliding-window per-IP rate limiting (bypassed for allowlisted IPs)
+    // 2. Sliding-window per-path and global per-IP rate limiting (bypassed for allowlisted IPs)
     if acl_decision != IpAccessDecision::AllowlistBypass {
+        if let Some((matched_rule, path_status)) =
+            state
+                .path_rate_limiter
+                .check(client_ip, &method_str, &path_str)
+        {
+            if !path_status.allowed {
+                let req_id = Uuid::new_v4().to_string();
+                state.metrics.record_rate_limited();
+                state.record_event(SecurityEvent::synthetic(
+                    req_id.clone(),
+                    client_ip,
+                    method_str,
+                    path_str,
+                    query_opt,
+                    Decision::RateLimited,
+                    format!(
+                        "Per-path rate limit '{}' ({}) exceeded (retry after {}s)",
+                        matched_rule.name, matched_rule.id, path_status.retry_after_secs
+                    ),
+                ));
+                warn!(
+                    client_ip = %client_ip,
+                    site = %site_label,
+                    rule_id = %matched_rule.id,
+                    retry_after = path_status.retry_after_secs,
+                    "Per-path rate limit exceeded"
+                );
+                let mut resp = (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({
+                        "error": "path_rate_limit_exceeded",
+                        "request_id": req_id,
+                        "site": site_label,
+                        "rule_id": matched_rule.id,
+                        "rule_name": matched_rule.name,
+                        "message": "Too many requests to this endpoint from this client IP",
+                        "retry_after_secs": path_status.retry_after_secs,
+                    })),
+                )
+                    .into_response();
+                if let Ok(val) = HeaderValue::from_str(&path_status.retry_after_secs.to_string()) {
+                    resp.headers_mut().insert(header::RETRY_AFTER, val);
+                }
+                if let Ok(val) = HeaderValue::from_str(&matched_rule.id) {
+                    resp.headers_mut()
+                        .insert(HeaderName::from_static("x-neurawaf-ratelimit-rule"), val);
+                }
+                attach_waf_headers(resp.headers_mut(), &req_id, "rate_limited", &site_label);
+                return resp;
+            }
+        }
+
         let rate_status = state.rate_limiter.check(client_ip);
         if !rate_status.allowed {
             let req_id = Uuid::new_v4().to_string();
@@ -1669,9 +1884,93 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response<
         }
     };
 
+    let content_type_opt = upstream_headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok());
+
+    let mut final_body_bytes = resp_bytes.to_vec();
+    let mut body_was_redacted = false;
+    let mut dlp_header_status: Option<&'static str> = None;
+    let mut dlp_header_findings: Option<String> = None;
+
+    if let Some(outcome) = state.dlp.inspect(content_type_opt, &final_body_bytes) {
+        state.metrics.record_dlp(outcome.action);
+        let categories_csv = outcome.findings.join(",");
+        dlp_header_findings = Some(categories_csv.clone());
+
+        let event_decision = match outcome.action {
+            DlpAction::Block => Decision::Block,
+            DlpAction::Redact | DlpAction::Monitor => Decision::MonitorFlag,
+        };
+        let action_word = match outcome.action {
+            DlpAction::Redact => "redacted",
+            DlpAction::Block => "blocked",
+            DlpAction::Monitor => "monitored",
+        };
+        dlp_header_status = Some(action_word);
+
+        warn!(
+            request_id = %request_id,
+            site = %site_label,
+            action = action_word,
+            matches = outcome.match_count,
+            categories = %categories_csv,
+            "Outbound Response DLP detected sensitive data in upstream response"
+        );
+        state.record_event(SecurityEvent::synthetic(
+            format!("{request_id}-dlp"),
+            client_ip,
+            method_str,
+            path_str,
+            query_opt,
+            event_decision,
+            format!(
+                "Outbound DLP {} {} sensitive finding(s): {}",
+                action_word, outcome.match_count, categories_csv
+            ),
+        ));
+
+        match outcome.action {
+            DlpAction::Block => {
+                let mut resp = (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({
+                        "error": "dlp_blocked_by_neurawaf",
+                        "request_id": request_id,
+                        "site": site_label,
+                        "categories": outcome.findings,
+                        "message": "Upstream response blocked due to sensitive data leak detection",
+                    })),
+                )
+                    .into_response();
+                let sec_headers = state.security_headers_snapshot();
+                if sec_headers.enabled {
+                    apply_security_headers(resp.headers_mut(), &sec_headers);
+                }
+                attach_waf_headers(resp.headers_mut(), &request_id, "dlp_block", &site_label);
+                resp.headers_mut().insert(
+                    HeaderName::from_static("x-neurawaf-dlp"),
+                    HeaderValue::from_static("blocked"),
+                );
+                if let Ok(val) = HeaderValue::from_str(&categories_csv) {
+                    resp.headers_mut()
+                        .insert(HeaderName::from_static("x-neurawaf-dlp-findings"), val);
+                }
+                return resp;
+            }
+            DlpAction::Redact => {
+                if let Some(redacted) = outcome.redacted_body {
+                    final_body_bytes = redacted;
+                    body_was_redacted = true;
+                }
+            }
+            DlpAction::Monitor => {}
+        }
+    }
+
     let mut response = Response::builder()
         .status(status)
-        .body(Body::from(resp_bytes))
+        .body(Body::from(final_body_bytes))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
 
     let sec_headers = state.security_headers_snapshot();
@@ -1679,6 +1978,9 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response<
     for (name, value) in &upstream_headers {
         let lower = name.as_str().to_ascii_lowercase();
         if is_hop_by_hop(&lower) {
+            continue;
+        }
+        if body_was_redacted && lower == "content-length" {
             continue;
         }
         if sec_headers.enabled
@@ -1709,6 +2011,19 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response<
         response
             .headers_mut()
             .insert(HeaderName::from_static("x-neurawaf-upstream"), up_val);
+    }
+    if let Some(dlp_status) = dlp_header_status {
+        response.headers_mut().insert(
+            HeaderName::from_static("x-neurawaf-dlp"),
+            HeaderValue::from_static(dlp_status),
+        );
+    }
+    if let Some(findings_csv) = dlp_header_findings {
+        if let Ok(val) = HeaderValue::from_str(&findings_csv) {
+            response
+                .headers_mut()
+                .insert(HeaderName::from_static("x-neurawaf-dlp-findings"), val);
+        }
     }
     response
 }

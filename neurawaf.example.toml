@@ -118,6 +118,29 @@ difficulty_bits = 16
 # Signed IP-bound clearance cookie lifetime in seconds
 cookie_ttl_secs = 1800
 
+[dlp]
+# Inspect outbound upstream HTTP response bodies for accidental sensitive data leaks
+enabled = false
+# Action on leak detection: "redact" (in-place masking), "block" (502), or "monitor"
+action = "redact"
+# Maximum response body size inspected (bytes, default 512 KiB)
+max_inspect_bytes = 524288
+detect_credit_cards = true
+detect_secrets = true
+detect_private_keys = true
+detect_ssn = true
+detect_stack_traces = true
+
+# Optional per-path / per-method sliding-window rate-limit rules (longest path_prefix wins).
+# [[path_rate_limits]]
+# id = "RL-LOGIN"
+# name = "Login Brute-Force Guard"
+# path_prefix = "/api/auth/login"
+# methods = ["POST"]
+# requests_per_window = 10
+# window_secs = 60
+# enabled = true
+
 # Optional multi-host virtual-host routing with per-site WAF policy overrides.
 # Exact hostnames take precedence over wildcard patterns (e.g. *.example.com).
 # Unmatched hosts fall back to [server].upstream_url and global [policy].

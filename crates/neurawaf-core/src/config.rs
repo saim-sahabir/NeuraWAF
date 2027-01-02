@@ -33,6 +33,9 @@ pub struct WafConfig {
     pub alerts: AlertsConfig,
     pub security_headers: SecurityHeadersConfig,
     pub challenge: ChallengeConfig,
+    pub dlp: DlpConfig,
+    /// Optional per-path / per-method rate limit rules overriding or tightening the global IP budget.
+    pub path_rate_limits: Vec<PathRateLimitRule>,
     /// Optional multi-host virtual-host routing rules with per-site WAF policy overrides.
     pub sites: Vec<SiteRoute>,
 }
@@ -545,6 +548,147 @@ impl ChallengeConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DlpAction {
+    /// Replace sensitive spans in-place (e.g. `[REDACTED:CREDIT_CARD]`) before sending to client.
+    #[default]
+    Redact,
+    /// Block the leaking upstream response entirely (HTTP 502) so zero sensitive bytes leave.
+    Block,
+    /// Forward the response untouched while logging telemetry and `x-neurawaf-dlp: monitored`.
+    Monitor,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DlpConfig {
+    /// Enable outbound response body inspection for accidental sensitive data leaks.
+    pub enabled: bool,
+    /// Action taken when sensitive data is detected in an upstream response.
+    pub action: DlpAction,
+    /// Maximum response payload size inspected (bytes, default 512 KiB).
+    pub max_inspect_bytes: usize,
+    /// Detect Luhn-validated payment card numbers (PANs).
+    pub detect_credit_cards: bool,
+    /// Detect cloud/API keys, tokens, and JWTs (AWS, GitHub, OpenAI/Stripe, Slack, JWT).
+    pub detect_secrets: bool,
+    /// Detect PEM-encoded private key blocks.
+    pub detect_private_keys: bool,
+    /// Detect US Social Security Numbers (SSN).
+    pub detect_ssn: bool,
+    /// Detect internal server stack traces and database error leaks.
+    pub detect_stack_traces: bool,
+}
+
+impl Default for DlpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            action: DlpAction::Redact,
+            max_inspect_bytes: 512 * 1024,
+            detect_credit_cards: true,
+            detect_secrets: true,
+            detect_private_keys: true,
+            detect_ssn: true,
+            detect_stack_traces: true,
+        }
+    }
+}
+
+impl DlpConfig {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.max_inspect_bytes == 0 || self.max_inspect_bytes > 16 * 1024 * 1024 {
+            return Err(ConfigError::Validation(
+                "dlp.max_inspect_bytes must be between 1 and 16777216 bytes".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PathRateLimitRule {
+    /// Unique identifier for this path rate-limit rule (auto-generated if omitted).
+    pub id: String,
+    /// Human-readable display name (e.g. "Login Brute-Force Guard").
+    pub name: String,
+    /// URL path prefix to match (e.g. `"/api/auth"` or `"/login"`). Longest prefix wins.
+    pub path_prefix: String,
+    /// Optional uppercase HTTP method filter (e.g. `["POST"]`). Empty matches all methods.
+    pub methods: Vec<String>,
+    /// Maximum requests allowed per client IP within `window_secs`.
+    pub requests_per_window: u32,
+    /// Sliding window duration in seconds.
+    pub window_secs: u64,
+    /// Whether this rule is active.
+    pub enabled: bool,
+}
+
+impl Default for PathRateLimitRule {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            path_prefix: "/".to_string(),
+            methods: Vec::new(),
+            requests_per_window: 20,
+            window_secs: 60,
+            enabled: true,
+        }
+    }
+}
+
+impl PathRateLimitRule {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let prefix = self.path_prefix.trim();
+        if prefix.is_empty() || !prefix.starts_with('/') {
+            return Err(ConfigError::Validation(
+                "path_rate_limit.path_prefix must start with '/'".to_string(),
+            ));
+        }
+        if self.requests_per_window == 0 {
+            return Err(ConfigError::Validation(
+                "path_rate_limit.requests_per_window must be greater than 0".to_string(),
+            ));
+        }
+        if self.window_secs == 0 {
+            return Err(ConfigError::Validation(
+                "path_rate_limit.window_secs must be greater than 0".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns `true` when this rule is enabled and matches the HTTP method and path prefix.
+    pub fn matches(&self, method: &str, path: &str) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let prefix = self.path_prefix.trim();
+        let path_ok = if prefix == "/" {
+            true
+        } else {
+            let trimmed = prefix.trim_end_matches('/');
+            path == trimmed
+                || path.starts_with(prefix)
+                || path
+                    .strip_prefix(trimmed)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        };
+        if !path_ok {
+            return false;
+        }
+        if self.methods.is_empty() {
+            return true;
+        }
+        self.methods
+            .iter()
+            .any(|m| m.trim().eq_ignore_ascii_case(method))
+    }
+}
+
 impl WafConfig {
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let path_ref = path.as_ref();
@@ -647,6 +791,10 @@ impl WafConfig {
         }
         self.security_headers.validate()?;
         self.challenge.validate()?;
+        self.dlp.validate()?;
+        for rule in &self.path_rate_limits {
+            rule.validate()?;
+        }
         for site in &self.sites {
             site.validate()?;
         }

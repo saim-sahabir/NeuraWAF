@@ -19,6 +19,7 @@ neurawaf-core.workspace = true
 neurawaf-engine.workspace = true
 neurawaf-rules.workspace = true
 neurawaf-storage.workspace = true
+regex.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 rustls-pemfile.workspace = true

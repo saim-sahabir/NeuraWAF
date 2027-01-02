@@ -934,6 +934,7 @@ dependencies = [
  "neurawaf-rules",
  "neurawaf-storage",
  "rcgen",
+ "regex",
  "reqwest",
  "rustls",
  "rustls-pemfile",

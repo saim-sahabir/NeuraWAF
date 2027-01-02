@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use neurawaf_core::config::{
-    AlertFormat, AlertsConfig, ChallengeConfig, PolicyConfig, SecurityHeadersConfig, SiteRoute,
-    WafMode,
+    AlertFormat, AlertsConfig, ChallengeConfig, DlpConfig, PathRateLimitRule, PolicyConfig,
+    SecurityHeadersConfig, SiteRoute, WafMode,
 };
 use neurawaf_core::events::SecurityEvent;
 use neurawaf_core::models::{
@@ -171,6 +171,23 @@ impl Storage {
             CREATE TABLE IF NOT EXISTS challenge_config (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 config_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS dlp_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                config_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS path_rate_limits (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                path_prefix TEXT NOT NULL,
+                methods_json TEXT NOT NULL,
+                requests_per_window INTEGER NOT NULL,
+                window_secs INTEGER NOT NULL,
+                enabled INTEGER NOT NULL,
                 updated_at TEXT NOT NULL
             );
             ",
@@ -680,6 +697,95 @@ impl Storage {
         )?;
         Ok(())
     }
+
+    pub fn load_dlp_config(&self) -> Result<Option<DlpConfig>, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let raw: Option<String> = conn
+            .query_row("SELECT config_json FROM dlp_config WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        match raw {
+            Some(json_str) => Ok(Some(serde_json::from_str(&json_str)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn save_dlp_config(&self, cfg: &DlpConfig) -> Result<(), StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let json_str = serde_json::to_string(cfg)?;
+        conn.execute(
+            "INSERT INTO dlp_config (id, config_json, updated_at)
+             VALUES (1, ?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET
+               config_json = excluded.config_json,
+               updated_at = excluded.updated_at",
+            params![json_str, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_path_rate_limits(&self) -> Result<Vec<PathRateLimitRule>, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, path_prefix, methods_json, requests_per_window, window_secs, enabled
+             FROM path_rate_limits
+             ORDER BY length(path_prefix) DESC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let methods_json: String = r.get(3)?;
+            let methods: Vec<String> = serde_json::from_str(&methods_json).unwrap_or_default();
+            Ok(PathRateLimitRule {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                path_prefix: r.get(2)?,
+                methods,
+                requests_per_window: r.get::<_, i64>(4)?.max(1) as u32,
+                window_secs: r.get::<_, i64>(5)?.max(1) as u64,
+                enabled: r.get::<_, i64>(6)? != 0,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_path_rate_limit(&self, rule: &PathRateLimitRule) -> Result<(), StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let methods_json = serde_json::to_string(&rule.methods)?;
+        conn.execute(
+            "INSERT INTO path_rate_limits (
+                id, name, path_prefix, methods_json, requests_per_window, window_secs, enabled, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               path_prefix = excluded.path_prefix,
+               methods_json = excluded.methods_json,
+               requests_per_window = excluded.requests_per_window,
+               window_secs = excluded.window_secs,
+               enabled = excluded.enabled,
+               updated_at = excluded.updated_at",
+            params![
+                rule.id,
+                rule.name,
+                rule.path_prefix,
+                methods_json,
+                rule.requests_per_window as i64,
+                rule.window_secs as i64,
+                if rule.enabled { 1i64 } else { 0i64 },
+                Utc::now().to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_path_rate_limit(&self, id: &str) -> Result<bool, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let affected = conn.execute("DELETE FROM path_rate_limits WHERE id = ?1", params![id])?;
+        Ok(affected > 0)
+    }
 }
 
 fn enum_snake_str<T: serde::Serialize>(val: &T) -> Result<String, StorageError> {
@@ -746,6 +852,33 @@ mod tests {
         assert!(loaded_ch.enabled);
         assert_eq!(loaded_ch.difficulty_bits, 14);
         assert_eq!(loaded_ch.cookie_ttl_secs, 900);
+
+        // DLP config & per-path rate limits
+        let dlp = DlpConfig {
+            enabled: true,
+            action: neurawaf_core::config::DlpAction::Block,
+            ..DlpConfig::default()
+        };
+        store.save_dlp_config(&dlp).unwrap();
+        let loaded_dlp = store.load_dlp_config().unwrap().unwrap();
+        assert!(loaded_dlp.enabled);
+        assert_eq!(loaded_dlp.action, neurawaf_core::config::DlpAction::Block);
+
+        let prl = PathRateLimitRule {
+            id: "RL-LOGIN".to_string(),
+            name: "Login Guard".to_string(),
+            path_prefix: "/api/login".to_string(),
+            methods: vec!["POST".to_string()],
+            requests_per_window: 5,
+            window_secs: 60,
+            enabled: true,
+        };
+        store.upsert_path_rate_limit(&prl).unwrap();
+        let loaded_prls = store.list_path_rate_limits().unwrap();
+        assert_eq!(loaded_prls.len(), 1);
+        assert_eq!(loaded_prls[0].path_prefix, "/api/login");
+        assert!(store.delete_path_rate_limit("RL-LOGIN").unwrap());
+        assert!(store.list_path_rate_limits().unwrap().is_empty());
 
         // Custom rules
         let rule = CustomRule {
