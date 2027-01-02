@@ -1567,3 +1567,167 @@ async fn audit_exports_and_pow_bot_challenge_end_to_end() {
     assert_eq!(json_export["count"].as_u64(), Some(1));
     assert_eq!(json_export["events"][0]["decision"], "challenged");
 }
+
+#[tokio::test]
+async fn sse_event_stream_and_load_balanced_failover() {
+    let node_a = spawn_tagged_upstream("node-a").await;
+    let node_b = spawn_tagged_upstream("node-b").await;
+    // Bind and immediately drop a local port to simulate an unreachable backend node
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead_listener.local_addr().unwrap();
+    drop(dead_listener);
+
+    let url_a = format!("http://{node_a}");
+    let url_b = format!("http://{node_b}");
+    let url_dead = format!("http://{dead_addr}");
+
+    let mut cfg = config_with_auth_disabled(node_a);
+    cfg.server.upstream_url = url_a.clone();
+    cfg.server.upstream_urls = vec![url_a.clone(), url_b.clone()];
+    cfg.server.health_check_path = Some("/health".to_string());
+    cfg.server.health_check_interval_secs = 2;
+    cfg.sites.push(neurawaf_core::config::SiteRoute {
+        id: "SITE-LB".to_string(),
+        name: "Failover Pool".to_string(),
+        host: "lb.example.test".to_string(),
+        upstream_url: url_dead.clone(),
+        upstream_urls: vec![url_dead.clone(), url_b.clone()],
+        mode: None,
+        block_threshold: None,
+        preserve_host: true,
+        enabled: true,
+    });
+
+    let waf_addr = spawn_waf(cfg).await;
+    let client = reqwest::Client::new();
+
+    // 1. Default multi-upstream pool round-robins across node-a and node-b and emits x-neurawaf-upstream
+    let mut seen_backends = std::collections::HashSet::new();
+    for i in 0..4 {
+        let resp = client
+            .get(format!("http://{waf_addr}/api/rr/{i}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let chosen = resp
+            .headers()
+            .get("x-neurawaf-upstream")
+            .expect("expected x-neurawaf-upstream header")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(chosen == url_a || chosen == url_b);
+        let body: Value = resp.json().await.unwrap();
+        seen_backends.insert(body["backend"].as_str().unwrap().to_string());
+    }
+    assert!(seen_backends.contains("node-a"));
+    assert!(seen_backends.contains("node-b"));
+
+    // 2. Virtual host pool with a dead primary transparently fails over to healthy node-b
+    for i in 0..3 {
+        let resp = client
+            .get(format!("http://{waf_addr}/api/failover/{i}"))
+            .header("host", "lb.example.test")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("x-neurawaf-upstream")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            url_b
+        );
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["backend"], "node-b");
+    }
+
+    // 3. Upstream health API & Prometheus expose healthy vs unhealthy nodes
+    let upstreams_resp: Value = client
+        .get(format!("http://{waf_addr}/__neurawaf/api/upstreams"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let list = upstreams_resp["upstreams"].as_array().unwrap();
+    assert_eq!(list.len(), 3);
+    let dead_entry = list
+        .iter()
+        .find(|u| u["url"].as_str() == Some(url_dead.as_str()))
+        .expect("dead upstream missing from snapshot");
+    assert_eq!(dead_entry["healthy"].as_bool(), Some(false));
+    let node_b_entry = list
+        .iter()
+        .find(|u| u["url"].as_str() == Some(url_b.as_str()))
+        .expect("node-b missing from snapshot");
+    assert_eq!(node_b_entry["healthy"].as_bool(), Some(true));
+
+    let prom_text = client
+        .get(format!("http://{waf_addr}/__neurawaf/prometheus"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(prom_text.contains("neurawaf_upstreams_total 3"));
+    assert!(prom_text.contains("neurawaf_upstreams_healthy 2"));
+
+    // 4. Real-time SSE telemetry stream pushes connected frame and live security_event frames
+    let mut sse_resp = client
+        .get(format!("http://{waf_addr}/__neurawaf/api/events/stream"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), reqwest::StatusCode::OK);
+    assert!(sse_resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("text/event-stream"));
+
+    let first_chunk = tokio::time::timeout(std::time::Duration::from_secs(3), sse_resp.chunk())
+        .await
+        .expect("timed out waiting for initial SSE chunk")
+        .unwrap()
+        .expect("SSE stream ended unexpectedly");
+    let first_text = String::from_utf8_lossy(&first_chunk);
+    assert!(
+        first_text.contains("event: connected"),
+        "expected connected SSE event, got: {first_text}"
+    );
+
+    // Trigger a live request and verify the SSE stream pushes it immediately
+    let trigger_resp = client
+        .get(format!("http://{waf_addr}/api/sse-live-probe"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(trigger_resp.status(), reqwest::StatusCode::OK);
+
+    let mut received = String::new();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(Some(chunk))) =
+            tokio::time::timeout(std::time::Duration::from_millis(750), sse_resp.chunk()).await
+        {
+            received.push_str(&String::from_utf8_lossy(&chunk));
+            if received.contains("event: security_event")
+                && received.contains("/api/sse-live-probe")
+            {
+                break;
+            }
+        }
+    }
+    assert!(
+        received.contains("event: security_event") && received.contains("/api/sse-live-probe"),
+        "expected live security_event in SSE stream, got: {received}"
+    );
+}

@@ -117,10 +117,14 @@
     ipLists: { blocklist: [], allowlist: [] },
     customRules: [],
     sites: [],
+    upstreams: [],
     defaultUpstream: "",
+    defaultUpstreams: [],
+    metrics: null,
     builtinRuleCount: 10,
     activeDrawerEvent: null,
     refreshTimer: null,
+    eventSource: null,
     policyDirty: false,
     alertsDirty: false,
     secHeadersDirty: false,
@@ -228,6 +232,7 @@
   function showAuthScreen(errorMessage = "") {
     state.authenticated = false;
     stopAutoRefresh();
+    stopEventStream();
     $("app-shell").classList.add("is-hidden");
     $("auth-screen").classList.remove("is-hidden");
     const errEl = $("login-error");
@@ -314,6 +319,10 @@
   }
 
   function renderMetrics(metrics) {
+    state.metrics = {
+      ...metrics,
+      threats_by_category: { ...(metrics.threats_by_category || {}) },
+    };
     const total = Number(metrics.total_requests || 0);
     const blocked = Number(metrics.blocked_requests || 0);
     const allowed = Number(metrics.allowed_requests || 0);
@@ -870,9 +879,16 @@
     }
   }
 
-  function renderSites(sites, defaultUpstream) {
+  function renderSites(sites, defaultUpstream, defaultUpstreams) {
     state.sites = Array.isArray(sites) ? sites : [];
-    state.defaultUpstream = defaultUpstream || state.defaultUpstream || "—";
+    const fallbackPool =
+      Array.isArray(defaultUpstreams) && defaultUpstreams.length > 0
+        ? defaultUpstreams
+        : defaultUpstream
+          ? [defaultUpstream]
+          : [];
+    state.defaultUpstreams = fallbackPool;
+    state.defaultUpstream = fallbackPool.join(", ") || state.defaultUpstream || "—";
 
     const enabledCount = state.sites.filter((s) => s.enabled).length;
     $("nav-sites-count").textContent = String(state.sites.length);
@@ -912,10 +928,19 @@
       head.appendChild(el("span", modeBadgeCls, modeLabel));
       card.appendChild(head);
 
-      card.appendChild(el("div", "mono rule-pattern", `${site.host}  →  ${site.upstream_url}`));
+      const pool =
+        Array.isArray(site.upstream_urls) && site.upstream_urls.length > 0
+          ? site.upstream_urls
+          : site.upstream_url
+            ? [site.upstream_url]
+            : [];
+      card.appendChild(el("div", "mono rule-pattern", `${site.host}  →  ${pool.join(", ")}`));
 
       const foot = el("div", "rule-card-foot");
       const tags = el("div", "rule-meta-tags");
+      if (pool.length > 1) {
+        tags.appendChild(el("span", "signal-tag", `${pool.length} backends · RR`));
+      }
       if (site.block_threshold !== null && site.block_threshold !== undefined) {
         tags.appendChild(el("span", "signal-tag", `threshold=${Number(site.block_threshold).toFixed(2)}`));
       } else {
@@ -959,6 +984,57 @@
       foot.appendChild(actions);
       card.appendChild(foot);
       container.appendChild(card);
+    });
+  }
+
+  function renderUpstreams(upstreams) {
+    state.upstreams = Array.isArray(upstreams) ? upstreams : [];
+    const healthyCount = state.upstreams.filter((u) => u.healthy).length;
+    const metaEl = $("upstreams-health-meta");
+    if (metaEl) {
+      metaEl.textContent = `${healthyCount}/${state.upstreams.length} healthy · round-robin failover`;
+    }
+
+    const tbody = $("upstreams-health-body");
+    if (!tbody) return;
+    tbody.replaceChildren();
+
+    if (state.upstreams.length === 0) {
+      const tr = el("tr");
+      const td = el("td", "empty-cell", "No upstream backends registered yet.");
+      td.colSpan = 6;
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      return;
+    }
+
+    state.upstreams.forEach((node) => {
+      const tr = el("tr");
+      tr.appendChild(el("td", "mono", node.url || "—"));
+
+      const healthTd = el("td");
+      healthTd.appendChild(
+        el("span", node.healthy ? "badge badge-allow" : "badge badge-block", node.healthy ? "Healthy" : "Unhealthy")
+      );
+      tr.appendChild(healthTd);
+
+      const reqs = Number(node.total_requests || 0).toLocaleString();
+      const errs = Number(node.total_errors || 0).toLocaleString();
+      tr.appendChild(el("td", "mono", `${reqs} req · ${errs} err`));
+
+      const lat =
+        node.last_latency_ms !== null && node.last_latency_ms !== undefined
+          ? `${Number(node.last_latency_ms)} ms`
+          : "—";
+      tr.appendChild(el("td", "mono", lat));
+
+      const checked = node.last_checked ? formatTime(node.last_checked) : "Pending";
+      tr.appendChild(el("td", "mono", checked));
+
+      const errText = node.last_error ? String(node.last_error) : "—";
+      tr.appendChild(el("td", "mono truncate", errText));
+
+      tbody.appendChild(tr);
     });
   }
 
@@ -1022,7 +1098,8 @@
       renderEvents();
       renderIpLists(ipLists);
       renderCustomRules(snapshot.custom_rules, snapshot.builtin_rule_count);
-      renderSites(snapshot.sites, health.upstream);
+      renderSites(snapshot.sites, health.upstream, health.default_upstreams);
+      renderUpstreams(snapshot.upstreams);
       renderAiIntel(snapshot.ai_intel);
       if (forcePolicySync || !state.policyDirty) {
         syncPolicyForm(policyPayload.policy);
@@ -1089,8 +1166,13 @@
     $("btn-refresh").addEventListener("click", () => refreshAll(true));
 
     $("toggle-autorefresh").addEventListener("change", (e) => {
-      if (e.target.checked) startAutoRefresh();
-      else stopAutoRefresh();
+      if (e.target.checked) {
+        startAutoRefresh();
+        startEventStream();
+      } else {
+        stopAutoRefresh();
+        stopEventStream();
+      }
     });
 
     // Events filtering & export
@@ -1222,10 +1304,15 @@
       e.preventDefault();
       const rawMode = $("site-mode").value.trim();
       const rawThreshold = $("site-threshold").value.trim();
+      const parsedUpstreams = $("site-upstream")
+        .value.split(/[\n,]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
       const payload = {
         name: $("site-name").value.trim(),
         host: $("site-host").value.trim(),
-        upstream_url: $("site-upstream").value.trim(),
+        upstream_url: parsedUpstreams[0] || "",
+        upstream_urls: parsedUpstreams,
         mode: rawMode || null,
         block_threshold: rawThreshold === "" ? null : Number(rawThreshold),
         preserve_host: $("site-preserve-host").checked,
@@ -1435,7 +1522,10 @@
         $("login-password").value = "";
         showAppShell(res.username || username, true);
         await refreshAll(true);
-        if ($("toggle-autorefresh").checked) startAutoRefresh();
+        if ($("toggle-autorefresh").checked) {
+          startAutoRefresh();
+          startEventStream();
+        }
       } catch (err) {
         errEl.textContent = err.message || "Sign in failed";
         errEl.classList.remove("is-hidden");
@@ -1453,13 +1543,102 @@
     });
   }
 
+  function setSseStatus(kind, label) {
+    const dot = $("status-sse-dot");
+    const text = $("status-sse-label");
+    if (dot) {
+      dot.className =
+        kind === "ok"
+          ? "status-dot is-ok"
+          : kind === "warn"
+            ? "status-dot is-warn"
+            : kind === "err"
+              ? "status-dot is-err"
+              : "status-dot";
+    }
+    if (text) {
+      text.textContent = label;
+    }
+  }
+
+  function applyLiveEventToMetrics(ev) {
+    if (!state.metrics || !ev) return;
+    const m = state.metrics;
+    m.total_requests = Number(m.total_requests || 0) + 1;
+    if (ev.decision === "block") m.blocked_requests = Number(m.blocked_requests || 0) + 1;
+    else if (ev.decision === "allow") m.allowed_requests = Number(m.allowed_requests || 0) + 1;
+    else if (ev.decision === "monitor_flag") m.monitored_flags = Number(m.monitored_flags || 0) + 1;
+    else if (ev.decision === "challenged") m.challenged_requests = Number(m.challenged_requests || 0) + 1;
+    else if (ev.decision === "rate_limited") m.rate_limited_requests = Number(m.rate_limited_requests || 0) + 1;
+
+    if (Array.isArray(ev.findings)) {
+      m.threats_by_category = m.threats_by_category || {};
+      ev.findings.forEach((f) => {
+        if (f && f.category) {
+          m.threats_by_category[f.category] = Number(m.threats_by_category[f.category] || 0) + 1;
+        }
+      });
+    }
+    renderMetrics(m);
+  }
+
+  function startEventStream() {
+    stopEventStream();
+    if (!state.authenticated || typeof EventSource === "undefined") {
+      setSseStatus("off", "SSE Off");
+      return;
+    }
+
+    setSseStatus("warn", "SSE Connecting…");
+    const es = new EventSource("/__neurawaf/api/events/stream", { withCredentials: true });
+    state.eventSource = es;
+
+    es.addEventListener("connected", () => {
+      setSseStatus("ok", "SSE Live");
+    });
+
+    es.addEventListener("security_event", (msg) => {
+      try {
+        const ev = JSON.parse(msg.data);
+        if (!ev || !ev.request_id) return;
+        const exists = state.events.some((item) => item.request_id === ev.request_id);
+        if (!exists) {
+          state.events.unshift(ev);
+          if (state.events.length > 250) {
+            state.events.length = 250;
+          }
+          renderEvents();
+          applyLiveEventToMetrics(ev);
+        }
+      } catch (err) {
+        console.error("Malformed SSE security_event frame:", err);
+      }
+    });
+
+    es.onerror = () => {
+      if (!state.authenticated) {
+        stopEventStream();
+        return;
+      }
+      setSseStatus("warn", "SSE Reconnecting…");
+    };
+  }
+
+  function stopEventStream() {
+    if (state.eventSource) {
+      state.eventSource.close();
+      state.eventSource = null;
+    }
+    setSseStatus("off", "SSE Off");
+  }
+
   function startAutoRefresh() {
     stopAutoRefresh();
     state.refreshTimer = setInterval(() => {
       if (state.authenticated && document.visibilityState === "visible") {
         refreshAll(false);
       }
-    }, 5000);
+    }, 15000);
   }
 
   function stopAutoRefresh() {
@@ -1479,7 +1658,10 @@
       }
       showAppShell(authStatus.username, Boolean(authStatus.enabled));
       await refreshAll(true);
-      if ($("toggle-autorefresh").checked) startAutoRefresh();
+      if ($("toggle-autorefresh").checked) {
+        startAutoRefresh();
+        startEventStream();
+      }
     } catch {
       showAuthScreen("Unable to reach NeuraWAF control plane.");
     }

@@ -166,13 +166,17 @@
         </div>
 
         <div class="topbar-right">
+          <div class="status-chip" id="status-sse" title="Real-time Server-Sent Events telemetry stream">
+            <span class="status-dot" id="status-sse-dot"></span>
+            <span id="status-sse-label">SSE Off</span>
+          </div>
           <div class="status-chip" id="status-health" title="Control plane connection status">
             <span class="status-dot" id="status-dot"></span>
             <span id="status-mode-label">Connecting…</span>
           </div>
           <label class="toggle-inline" for="toggle-autorefresh">
             <input type="checkbox" id="toggle-autorefresh" checked />
-            <span>Auto-refresh</span>
+            <span>Live Stream</span>
           </label>
           <button class="btn btn-secondary" id="btn-refresh" type="button">Refresh</button>
         </div>
@@ -509,8 +513,9 @@
                 </div>
 
                 <div class="field">
-                  <label class="field-label" for="site-upstream">Upstream Backend URL</label>
-                  <input type="url" id="site-upstream" class="input mono" placeholder="http://127.0.0.1:4001" required />
+                  <label class="field-label" for="site-upstream">Upstream Backend URL(s)</label>
+                  <input type="text" id="site-upstream" class="input mono" placeholder="http://127.0.0.1:4001, http://127.0.0.1:4002" required />
+                  <p class="field-hint">Provide one or more comma-separated URLs for round-robin load balancing and automatic failover.</p>
                 </div>
 
                 <div class="inline-fields">
@@ -548,7 +553,7 @@
               <div class="rule-card" style="margin-bottom: 12px;">
                 <div class="rule-card-head">
                   <div class="rule-title-group">
-                    <span class="rule-name">Default Fallback Route</span>
+                    <span class="rule-name">Default Fallback Pool</span>
                     <span class="mono rule-id">* (unmatched hosts)</span>
                   </div>
                   <span class="badge badge-allow">Fallback</span>
@@ -560,6 +565,32 @@
               </div>
             </section>
           </div>
+
+          <section class="panel">
+            <div class="panel-header">
+              <h2>Upstream Backend Health Pool</h2>
+              <span class="mono panel-meta" id="upstreams-health-meta">0/0 healthy · round-robin failover</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Backend URL</th>
+                    <th>Health</th>
+                    <th>Requests / Errors</th>
+                    <th>Last Latency</th>
+                    <th>Last Checked</th>
+                    <th>Last Error</th>
+                  </tr>
+                </thead>
+                <tbody id="upstreams-health-body">
+                  <tr>
+                    <td colspan="6" class="empty-cell">No upstream backends registered yet.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
         </section>
 
         <!-- VIEW 3: POLICY & ACCESS -->

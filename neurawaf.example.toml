@@ -4,8 +4,14 @@
 [server]
 # Address and port NeuraWAF listens on
 listen_addr = "0.0.0.0:8080"
-# Upstream web application origin URL
+# Primary upstream web application origin URL
 upstream_url = "http://127.0.0.1:3000"
+# Optional multi-upstream pool for round-robin load balancing & automatic failover
+# upstream_urls = ["http://127.0.0.1:3000", "http://127.0.0.1:3001"]
+# Optional active HTTP health check path probed across all registered upstreams
+# health_check_path = "/health"
+# Active health check probe interval in seconds (default 15, minimum 2)
+health_check_interval_secs = 15
 # Maximum request body size inspected and forwarded (in bytes, default 1 MiB)
 max_body_bytes = 1048576
 # Upstream request timeout in seconds
@@ -121,6 +127,7 @@ cookie_ttl_secs = 1800
 # name = "Public API"
 # host = "api.example.com"
 # upstream_url = "http://127.0.0.1:4001"
+# upstream_urls = ["http://127.0.0.1:4001", "http://127.0.0.1:4003"]
 # mode = "block"
 # block_threshold = 0.55
 # preserve_host = true

@@ -45,6 +45,8 @@ pub struct PrometheusExtras {
     pub ip_allowlist_size: usize,
     pub sites_total: usize,
     pub sites_enabled: usize,
+    pub upstreams_total: usize,
+    pub upstreams_healthy: usize,
 }
 
 impl MetricsRegistry {
@@ -294,6 +296,24 @@ impl MetricsRegistry {
         );
         let _ = writeln!(out, "# TYPE neurawaf_sites_enabled gauge");
         let _ = writeln!(out, "neurawaf_sites_enabled {}", extras.sites_enabled);
+
+        let _ = writeln!(
+            out,
+            "# HELP neurawaf_upstreams_total Total configured upstream backend nodes."
+        );
+        let _ = writeln!(out, "# TYPE neurawaf_upstreams_total gauge");
+        let _ = writeln!(out, "neurawaf_upstreams_total {}", extras.upstreams_total);
+
+        let _ = writeln!(
+            out,
+            "# HELP neurawaf_upstreams_healthy Currently healthy upstream backend nodes."
+        );
+        let _ = writeln!(out, "# TYPE neurawaf_upstreams_healthy gauge");
+        let _ = writeln!(
+            out,
+            "neurawaf_upstreams_healthy {}",
+            extras.upstreams_healthy
+        );
 
         out
     }
